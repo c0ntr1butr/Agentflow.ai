@@ -245,16 +245,29 @@ export function Transactions() {
       <PageHeader eyebrow="PAYMENTS & FINANCE" title="Transactions" subtitle="Authorized → pending → paid → transferred, with failures and refunds reconciled from Stripe." right={<button className="btn-secondary flex items-center gap-2" onClick={load}><RefreshCw size={14} /> Refresh</button>} />
       {rows.length === 0 ? <EmptyState title="No payments yet" action={<Link to="/console/finance/pay" className="btn-primary">Make a payment</Link>} /> : (
         <div className="surface border hairline rounded-xl overflow-x-auto">
-          <table className="w-full text-sm"><thead className="text-left text-neutral-500 text-xs uppercase font-mono-plex"><tr><th className="p-3">Payment</th><th className="p-3">Merchant</th><th className="p-3">Amount</th><th className="p-3">Status</th><th className="p-3">Receipt</th><th className="p-3">Actions</th></tr></thead>
+          <table className="w-full text-sm"><thead className="text-left text-neutral-500 text-xs uppercase font-mono-plex"><tr><th className="p-3">Payment</th><th className="p-3">Payer</th><th className="p-3">Beneficiary</th><th className="p-3">Amount</th><th className="p-3">Status</th><th className="p-3">Receipt</th><th className="p-3">Actions</th></tr></thead>
             <tbody>{rows.map((p) => (
               <tr key={p.id} className="border-t hairline align-top">
                 <td className="p-3"><div className="font-mono-plex text-xs">{p.id}</div><div className="text-xs text-neutral-500">{p.purpose}</div><div className="text-xs text-neutral-600">{when(p.created_at)} · {p.requested_by_email}</div></td>
-                <td className="p-3">{p.merchant_name}</td>
+                <td className="p-3 text-xs">{p.payer ? <>
+                  <div className="text-sm text-neutral-200">{p.payer.name || "—"}</div>
+                  <div className="text-neutral-400">{p.payer.email}{p.payer.phone && <> · {p.payer.phone}</>}</div>
+                  {p.payer.address && <div className="text-neutral-500">{[p.payer.address.line1, p.payer.address.city, p.payer.address.postal_code, p.payer.address.country].filter(Boolean).join(", ")}</div>}
+                  {p.payer.card && <div className="text-neutral-500 font-mono-plex">{(p.payer.card.brand || "card").toUpperCase()} •••• {p.payer.card.last4}</div>}
+                </> : <span className="text-neutral-600">Collected at Checkout</span>}</td>
+                <td className="p-3">{p.merchant_name}
+                  {p.beneficiary_credit ? <div className="text-xs mt-1">
+                    <div className="text-emerald-300">Credited {money(p.beneficiary_credit.amount, p.beneficiary_credit.currency)}</div>
+                    {p.beneficiary_credit.platform_fee > 0 && <div className="text-neutral-500">platform fee {money(p.beneficiary_credit.platform_fee, p.beneficiary_credit.currency)}</div>}
+                    {p.beneficiary_credit.amount_reversed > 0 && <div className="text-violet-300">reversed {money(p.beneficiary_credit.amount_reversed, p.beneficiary_credit.currency)}</div>}
+                    <div className="text-neutral-600 font-mono-plex">{p.beneficiary_credit.transfer_id} → {p.beneficiary_credit.destination_payment}</div>
+                  </div> : <div className="text-xs text-neutral-600 font-mono-plex">{p.stripe_account_id}</div>}
+                </td>
                 <td className="p-3 font-mono-plex">{money(p.amount, p.currency)}{p.application_fee_amount > 0 && <div className="text-xs text-neutral-500">fee {money(p.application_fee_amount, p.currency)}</div>}{p.refunded_amount > 0 && <div className="text-xs text-violet-300">refunded {money(p.refunded_amount, p.currency)}</div>}</td>
                 <td className="p-3"><Pill status={p.status} /><div className="text-xs text-neutral-500 mt-1 max-w-[14rem]">{p.reasons?.join(", ")}{p.last_payment_error && ` · last attempt: ${p.last_payment_error}`}</div></td>
                 <td className="p-3 text-xs">{p.receipt_signature_valid ? <span className="text-emerald-300 flex items-center gap-1"><CheckCircle2 size={12} /> signed</span> : <span className="text-red-400 flex items-center gap-1"><XCircle size={12} /> invalid</span>}
                   {p.approval && <div className={p.approval_signature_valid ? "text-emerald-300" : "text-red-400"}>approval {p.approval_signature_valid ? "signed" : "invalid"}</div>}
-                  <details className="mt-1"><summary className="cursor-pointer text-neutral-500">details</summary><pre className="whitespace-pre-wrap break-all max-w-sm text-neutral-400">{JSON.stringify({ receipt: p.receipt, approval: p.approval, stripe: { checkout_session_id: p.checkout_session_id, payment_intent_id: p.payment_intent_id, charge_id: p.charge_id, transfer_id: p.transfer_id }, history: p.history }, null, 2)}</pre></details></td>
+                  <details className="mt-1"><summary className="cursor-pointer text-neutral-500">details</summary><pre className="whitespace-pre-wrap break-all max-w-sm text-neutral-400">{JSON.stringify({ receipt: p.receipt, approval: p.approval, stripe: { checkout_session_id: p.checkout_session_id, payment_intent_id: p.payment_intent_id, charge_id: p.charge_id, transfer_id: p.transfer_id }, beneficiary_credit: p.beneficiary_credit, history: p.history }, null, 2)}</pre></details></td>
                 <td className="p-3"><div className="flex flex-wrap gap-2">
                   {p.status === "pending_approval" && isAdmin && <><button disabled={!!busy} className="btn-primary text-xs" onClick={() => act(p.id, "approve")}>Approve</button><button disabled={!!busy} className="btn-secondary text-xs" onClick={() => act(p.id, "reject")}>Reject</button></>}
                   {(p.status === "authorized" || p.status === "pending") && isEditor && <button disabled={!!busy} className="btn-primary text-xs flex items-center gap-1" onClick={() => act(p.id, "checkout")}><CreditCard size={12} /> {p.status === "pending" ? "Resume Checkout" : "Pay"}</button>}

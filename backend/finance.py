@@ -401,6 +401,9 @@ def build_finance_router(db, require_role):
                 line_items=[{'quantity': 1, 'price_data': {'currency': r_['currency'], 'unit_amount': r_['amount'],
                                                            'product_data': {'name': f"{p['merchant_name']}: {r_['purpose']}"[:250]}}}],
                 payment_intent_data=pi_data, metadata={'finance_payment_id': pid, 'org_id': org, 'receipt_digest': digest(r_)[:32]},
+                # Collect the payer's real details on Stripe's page (saved to the org's Stripe customer).
+                billing_address_collection='required', phone_number_collection={'enabled': True},
+                customer_update={'name': 'auto', 'address': 'auto'},
                 success_url=f'{origin}/console/finance/transactions?payment={pid}&checkout=success',
                 cancel_url=f'{origin}/console/finance/transactions?payment={pid}&checkout=cancel',
                 idempotency_key=f'agentflow-{pid}-checkout-{attempt}')
@@ -529,10 +532,22 @@ def build_finance_router(db, require_role):
 
 
 # ------------------------------------------------------------------ reconciliation
+def payer_details(session, charge) -> dict:
+    """Payer identity as collected by Stripe Checkout (no full card data is ever available)."""
+    cd = _get(session, 'customer_details', {}) or {}
+    addr = _get(cd, 'address', {}) or {}
+    card = _get(_get(charge, 'payment_method_details', {}), 'card', {}) or {}
+    billing = _get(charge, 'billing_details', {}) or {}
+    return {'name': _get(cd, 'name') or _get(billing, 'name'), 'email': _get(cd, 'email') or _get(billing, 'email'),
+            'phone': _get(cd, 'phone') or _get(billing, 'phone'),
+            'address': {k: _get(addr, k) for k in ('line1', 'line2', 'city', 'state', 'postal_code', 'country')} if addr else None,
+            'card': {'brand': _get(card, 'brand'), 'last4': _get(card, 'last4'), 'country': _get(card, 'country')} if card else None}
+
+
 async def reconcile_payment(db, stripe, key, p: dict):
     """Derive payment state from the live Checkout Session / PaymentIntent / Charge."""
     session = await asyncio.to_thread(stripe.checkout.Session.retrieve, p['checkout_session_id'], api_key=key,
-                                      expand=['payment_intent', 'payment_intent.latest_charge'])
+                                      expand=['payment_intent', 'payment_intent.latest_charge', 'payment_intent.latest_charge.transfer'])
     meta = _get(session, 'metadata', {})
     update, event = {}, None
     if _get(meta, 'finance_payment_id') != p['id'] or _get(meta, 'org_id') != p['org_id']:
@@ -549,12 +564,27 @@ async def reconcile_payment(db, stripe, key, p: dict):
             update = {'status': 'failed', 'failure_reason': 'reconciliation_mismatch'}; event = 'reconciliation_mismatch'
             log.error('finance.reconcile.amount_or_destination_mismatch payment=%s', p['id'])
         else:
-            transfer = _ref_id(_get(charge, 'transfer'))
+            transfer_obj = _get(charge, 'transfer')
+            transfer = _ref_id(transfer_obj)
             refunded = _get(charge, 'amount_refunded', 0) or 0
-            status = 'refunded' if refunded >= p['amount'] else 'partially_refunded' if refunded else ('transferred' if transfer else 'paid')
-            update = {'status': status, 'payment_intent_id': _ref_id(pi), 'charge_id': _ref_id(charge), 'transfer_id': transfer,
-                      'refunded_amount': refunded, 'paid_at': p.get('paid_at') or time.time()}
-            event = status
+            update = {'payment_intent_id': _ref_id(pi), 'charge_id': _ref_id(charge), 'transfer_id': transfer,
+                      'refunded_amount': refunded, 'paid_at': p.get('paid_at') or time.time(), 'payer': payer_details(session, charge)}
+            if transfer_obj and not isinstance(transfer_obj, str):
+                # Beneficiary credit as recorded by Stripe on the transfer to the connected account.
+                if _ref_id(_get(transfer_obj, 'destination')) != p['stripe_account_id']:
+                    update = {'status': 'failed', 'failure_reason': 'transfer_destination_mismatch'}; event = 'reconciliation_mismatch'
+                    log.error('finance.reconcile.transfer_destination_mismatch payment=%s', p['id'])
+                else:
+                    update['beneficiary_credit'] = {
+                        'merchant_id': p['merchant_id'], 'merchant_name': p.get('merchant_name'), 'stripe_account_id': p['stripe_account_id'],
+                        'amount': _get(transfer_obj, 'amount'), 'currency': _get(transfer_obj, 'currency'),
+                        'amount_reversed': _get(transfer_obj, 'amount_reversed', 0) or 0, 'transfer_id': transfer,
+                        'destination_payment': _ref_id(_get(transfer_obj, 'destination_payment')),
+                        'platform_fee': p['amount'] - (_get(transfer_obj, 'amount') or 0)}
+            if 'status' not in update:
+                status = 'refunded' if refunded >= p['amount'] else 'partially_refunded' if refunded else ('transferred' if transfer else 'paid')
+                update['status'] = status
+                event = status
     if update and (update.get('status') != p['status'] or any(p.get(k) != v for k, v in update.items() if k != 'paid_at')):
         update['updated_at'] = time.time()
         await db.finance_payments.update_one({'id': p['id'], 'org_id': p['org_id']},

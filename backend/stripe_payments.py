@@ -480,7 +480,10 @@ def register_stripe_routes(api, db, require_role):
                 payment_method_types=['card'], line_items=[item],
                 success_url=f'{origin}/pricing/success?checkout_ref={ref}', cancel_url=f'{origin}/pricing',
                 metadata={'checkout_ref': ref, 'package_id': body.package_id, 'org_id': org_id},
-                subscription_data={'metadata': {'checkout_ref': ref, 'org_id': org_id}}, idempotency_key=ref)
+                subscription_data={'metadata': {'checkout_ref': ref, 'org_id': org_id}},
+                # Real payer/billing details for the subscription and its invoices.
+                billing_address_collection='required', customer_update={'name': 'auto', 'address': 'auto'},
+                idempotency_key=ref)
         except stripe.StripeError:
             logger.exception('Stripe checkout creation failed')
             raise HTTPException(502, 'Stripe checkout unavailable.')

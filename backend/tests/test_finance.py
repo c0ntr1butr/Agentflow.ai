@@ -365,3 +365,32 @@ def test_growth_price_mismatch_refused(monkeypatch, no_env_price):
     monkeypatch.setattr(sp, "stripe_client", lambda: (fake, "k"))
     with pytest.raises(HTTPException):
         run(sp.resolve_price_id("growth_monthly"))
+
+
+# ---------------- payer details + beneficiary credit
+def test_payer_details_and_beneficiary_credit_recorded(env, monkeypatch):
+    monkeypatch.setenv("STRIPE_PLATFORM_FEE_ENABLED", "1"); monkeypatch.setenv("STRIPE_PLATFORM_FEE_BPS", "250")
+    p = _checked_out(env)
+    kw = env.stripe.created_sessions[-1]
+    assert kw["billing_address_collection"] == "required" and kw["phone_number_collection"] == {"enabled": True}
+    assert kw["payment_intent_data"]["application_fee_amount"] == 250
+    transfer = Obj(id="tr_9", destination=p["stripe_account_id"], amount=9_750, currency="usd", amount_reversed=0, destination_payment="py_9")
+    _paid_session(env, p, transfer=transfer)
+    s = env.stripe.sessions[p["checkout_session_id"]]
+    s["customer_details"] = Obj(name="Jane Payer", email="jane@example.com", phone="+15555550100",
+                                address=Obj(line1="1 Main St", line2=None, city="SF", state="CA", postal_code="94105", country="US"))
+    s["payment_intent"]["latest_charge"]["payment_method_details"] = Obj(card=Obj(brand="visa", last4="4242", country="US"))
+    run(reconcile_payment(env.db, env.stripe, "k", p))
+    row = run(env.db.finance_payments.find_one({"id": p["id"]}))
+    assert row["status"] == "transferred"
+    assert row["payer"]["name"] == "Jane Payer" and row["payer"]["card"] == {"brand": "visa", "last4": "4242", "country": "US"}
+    c = row["beneficiary_credit"]
+    assert c["amount"] == 9_750 and c["platform_fee"] == 250 and c["destination_payment"] == "py_9" and c["merchant_name"] == "Acme Supplies"
+
+
+def test_transfer_to_wrong_account_fails_closed(env):
+    p = _checked_out(env)
+    _paid_session(env, p, transfer=Obj(id="tr_x", destination="acct_evil", amount=10_000, currency="usd"))
+    run(reconcile_payment(env.db, env.stripe, "k", p))
+    row = run(env.db.finance_payments.find_one({"id": p["id"]}))
+    assert row["status"] == "failed" and row["failure_reason"] == "transfer_destination_mismatch"
