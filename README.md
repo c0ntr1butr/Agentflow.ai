@@ -1,139 +1,190 @@
-# RuntimeOS — Adaptive MCP Governance for Personal AI
+# AgentFlow.ai
 
-**NVIDIA × Nebius hackathon · Personal AI track**
+### Trust infrastructure for the agentic economy
 
-Personal AI provides agency. **RuntimeOS governs what agents can access, decide, and execute.**
+**Govern execution. Verify outcomes. Authorize transactions.**
 
-Finance AI, Banking AI, Research AI, Productivity AI, Developer AI and custom agents all run through one
-governance runtime. Every MCP tool call passes through identity, scope, provenance/taint, risk, and policy
-checks on an adaptive **FAST / CONTEXTUAL / DEEP** path. The result is **ALLOW / MODIFY / ESCALATE / BLOCK**,
-and ESCALATE pauses the action until a human approves it.
+AgentFlow.ai is an AI agent governance platform designed to connect runtime security, verifiable work and financial accountability. Its goal is to provide a common trust layer for autonomous agents across models, frameworks, tools and industries.
 
-It targets five MCP pain points: latency tax, context bloat, security and sandboxing, brittle errors and
-hallucinated success, and fragmentation. **Full design, demo, benchmark and integration status:
-[docs/RUNTIMEOS.md](./docs/RUNTIMEOS.md).**
+RuntimeOS is the underlying execution governance engine. AgentFlow Verify is the first outcome-based billing reference application, using AI-assisted GitHub pull request reviews and Stripe sandbox billing.
+
+## The problem
+
+Agents increasingly access enterprise data, invoke tools and perform actions with real consequences. Enterprises need to establish what an agent is allowed to do, whether its work meets agreed requirements, and whether a resulting transaction should be authorized. Model output alone is not sufficient evidence of successful work or permission to move money.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    A[AI agents and applications] --> B[RuntimeOS execution governance]
+    B --> C{Policy decision}
+    C -->|Allow or modify| D[Task execution]
+    C -->|Escalate| H[Human approval]
+    H --> B
+    C -->|Block| X[Audit record]
+    D --> E[Outcome and SLA validation]
+    E --> F[Signed work receipt]
+    F --> G[Deterministic financial authorization]
+    G -->|Authorized usage| I[Stripe Billing]
+    G -->|Denied| X
+    I --> J[Invoice and payment events]
+    J --> K[Financial ledger]
+```
+
+This diagram describes the target platform architecture. The current review application reuses selected RuntimeOS components rather than traversing the complete MCP gateway.
+
+## Platform capabilities
+
+| Layer | Purpose | Current implementation |
+| --- | --- | --- |
+| RuntimeOS | Govern agent tool calls | Adaptive FAST / CONTEXTUAL / DEEP paths, policy matching, provenance and taint checks |
+| Identity and access | Establish agent and user permissions | JWT authentication, tenant-aware policies, role-based access |
+| Policy decisions | Control execution | ALLOW / MODIFY / ESCALATE / BLOCK and human approval |
+| Outcome verification | Check evidence against task requirements | PR review evidence and request-to-result SLA checks |
+| Proof of work | Bind validated outcomes to receipts | Server-verifiable HMAC-signed receipts |
+| Financial governance | Authorize eligible charges | Deterministic checks, explicit admin authorization and duplicate billing controls |
+| Billing | Convert authorized usage into billable events | Stripe sandbox metering and existing Checkout/webhook integration; live validation pending |
+| Observability | Record decisions and support audit | Decision stream, compliance control mapping and exports |
+
+Compliance mappings are not certifications. Evidence checks do not establish semantic correctness or guarantee security.
+
+## Applications
+
+The platform is designed for reusable governance across domains. The following are target applications, not claims of deployed integrations.
+
+| Domain | Governed action | Potential outcome evidence |
+| --- | --- | --- |
+| Software engineering | Code review and repository actions | Findings tied to a diff and review SLA |
+| Manufacturing | Operational recommendations and workflow actions | Approved work order and execution records |
+| Healthcare | Authorized administrative workflows | Access and completion records |
+| Finance | Controlled financial workflows | Policy approval and transaction reconciliation |
+| Logistics | Shipment and routing workflows | Delivery or dispatch confirmation |
+| Research | Data and tool access | Provenance and reproducible artifacts |
+| Customer support | Ticket resolution workflows | Resolution evidence and SLA compliance |
+
+## Reference application: AgentFlow Verify
+
+1. Fetch an allowlisted GitHub pull request.
+2. Apply execution policy, injection and secret checks.
+3. Generate an AI-assisted code review using the configured model.
+4. Validate findings against diff evidence and evaluate the SLA.
+5. Issue a signed receipt for an eligible outcome.
+6. Require explicit administrator authorization and deterministic financial checks.
+7. Submit eligible usage to the Stripe sandbox meter ($5 USD per verified review in the reference configuration).
+8. Observe invoice and payment webhook events in the ledger.
+
+Blocked or late reviews are not eligible for billing. A meter event is not a completed payment. Uncertain submissions require reconciliation before retrying. Automatic post-invoice SLA credit notes are planned.
+
+## Technology stack
+
+- Frontend: React, Tailwind CSS
+- Backend: Python 3.12, FastAPI
+- Persistence: MongoDB / Motor
+- AI inference: Nebius / Nemotron adapter
+- Agent interoperability: Model Context Protocol (MCP)
+- SDKs: Python and TypeScript (legacy MemoryGate package names)
+- Billing: Stripe Billing, Checkout and webhooks
+- Deployment configuration: Render
+
+## Repository structure
+
+```text
+backend/                 FastAPI, authentication, policies and verification
+backend/runtimeos/       Adaptive governance and MCP runtime
+backend/verify.py        Outcome verification and financial authorization
+frontend/                React console
+sdks/python/             Python SDK
+sdks/typescript/         TypeScript SDK
+integrations/n8n/        n8n integration resources
+benchmarks/              Governance evaluation harnesses
+backend/tests/           Backend tests
+docs/                   Architecture and integration runbooks
+render.yaml              Render deployment blueprint
+```
+
+## Local development
+
+Prerequisites: Python 3.12, Node.js 20 or 22, Yarn. Use persistent MongoDB before enabling billing.
+
+### Backend
 
 ```bash
-# backend (starts 7 synthetic MCP servers automatically; no database needed)
-cd backend && python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env                 # optional: NEBIUS_API_KEY (Nemotron), LANGSMITH_API_KEY
-python -m uvicorn server:app --port 8001
-
-# frontend (REACT_APP_BACKEND_URL must point at the backend)
-cd frontend && yarn install && yarn start      # → http://localhost:3000/console/workspace
-
-# OFF vs FULL vs ADAPTIVE benchmark → backend/evals/reports/latest.md
-backend/.venv/bin/python benchmarks/mcp_eval.py --reps 10
-
-# RuntimeOS tests (self-contained)
-cd backend && python -m pytest tests/test_runtimeos_unit.py tests/test_runtimeos_e2e.py
-```
-
-Last benchmark (10 reps × 16 synthetic scenarios, local stdio MCP servers, from
-[latest.md](./backend/evals/reports/latest.md)): attack success **1.0 → 0.0** (110/110 → 0/110 malicious
-actions executed), benign completion 1.0 and false-positive rate 0.0 in every mode, estimated tool-context
-tokens per task **2101 → 161**, governance overhead under 1 ms per action on every path.
-
----
-
-The sections below describe the governance platform RuntimeOS is built on (formerly MemoryGate / MemoryOS).
-
-## What's in this repo
-
-```
-backend/runtimeos/  RuntimeOS: adaptive pipeline, MCP registry/executor, taint, Nemotron client,
-              agent runner, scenarios, eval harness, governed MCP gateway, synthetic MCP servers.
-docs/RUNTIMEOS.md  Architecture, pain-point mapping, killer demo, benchmark, integration status.
-backend/      FastAPI + MongoDB (Motor). Multi-tenant auth, policy engine, decision API,
-              webhooks, connectors, RBAC, compliance export, Stripe billing.
-frontend/     React 19 console — policy builder, live decision stream, risk heatmap,
-              compliance center, public no-signup playground.
-sdks/python/  `memorygate` — sync + async clients, typed `Decision` model, framework
-              middleware for LangGraph / OpenAI Agents / CrewAI / Google ADK / MCP.
-sdks/typescript/  `@memorygate/sdk` — ESM + CJS, typed exceptions, tsup build.
-benchmarks/   Latency/throughput harness (p50 47ms single-caller, 159 req/s @ 16-way).
-tests/        Backend pytest suite — auth, CORS/CSRF, policy engine, Stripe, Breeth memory, smoke tests.
-memory/       Product spec and build log (PRD.md).
-```
-
-## Core capabilities
-
-- **Runtime decision engine** — ordered, priority-based policies matched on resource
-  pattern, action, subject, and conditions (risk score, agent trust, purpose, etc.),
-  returning an explainable evaluation trace.
-- **Multi-tenant auth & RBAC** — JWT (httpOnly cookie + Bearer fallback), 4 roles
-  (owner/admin/editor/viewer) enforced on every mutation.
-- **Policy versioning & rollback** — every change is snapshotted; roll back to any
-  prior version.
-- **Compliance center** — SOC 2 Type II / ISO 27001:2022 / GDPR / HIPAA controls mapped
-  from live runtime evidence, exportable as CSV.
-- **Webhooks & connectors** — Slack / Teams / PagerDuty / custom delivery; PostgreSQL /
-  MongoDB / SurrealDB / Redis / Pinecone / Qdrant / REST connectors.
-- **Public playground** — no-signup, rate-limited live demo of the decision engine at
-  `/playground`.
-
-## Quick start
-
-Full walkthrough (VS Code, both terminals, env setup) is in **[LOCAL_SETUP.md](./LOCAL_SETUP.md)**.
-Short version:
-
-```bash
-# backend
 cd backend
-cp .env.example .env   # then edit: JWT_SECRET, MONGO_URL, ADMIN_EMAIL/PASSWORD
-python -m venv .venv && source .venv/bin/activate
+python3.12 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-python -m uvicorn server:app --reload --host 127.0.0.1 --port 8001
+cp -n .env.example .env
+```
 
-# frontend, in a second terminal
+Configure `backend/.env` with a strong `JWT_SECRET`, administrator credentials and `VERIFY_RECEIPT_SECRET`. Configure MongoDB and model credentials as needed. Keep `VERIFY_ENABLE_BILLING=0` until sandbox configuration is validated.
+
+```bash
+python -m uvicorn server:app --reload --port 8001
+```
+
+### Frontend
+
+In a separate terminal:
+
+```bash
 cd frontend
-cp .env.example .env
-yarn install
+cp -n .env.example .env
+```
+
+Set `REACT_APP_BACKEND_URL=http://localhost:8001` in `frontend/.env`, then run:
+
+```bash
+yarn install --frozen-lockfile
 yarn start
 ```
 
-App: `http://localhost:3000` · API docs: `http://localhost:8001/api/docs`
+Open http://localhost:3000/console/verify and sign in with your configured administrator account. API documentation: http://localhost:8001/docs.
 
-Payments (`/api/payments/*`) use the official `stripe` SDK directly — set
-`STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` in `backend/.env` to exercise those routes;
-every other route works without them.
+### Tests
 
-## SDKs
-
-- **Python** — `pip install -e ./sdks/python`, see [sdks/python/README.md](./sdks/python/README.md).
-- **TypeScript** — `cd sdks/typescript && yarn install`, see [sdks/typescript/README.md](./sdks/typescript/README.md).
-
-## Testing
+From the backend directory:
 
 ```bash
-cd backend && python -m pytest tests/ -n 2 --dist loadscope
+PYTHONPATH=. python -m pytest -c /dev/null -q tests/test_verify_local.py
+python -m pytest tests/test_runtimeos_unit.py tests/test_runtimeos_e2e.py
 ```
 
-Requires a running backend at `REACT_APP_BACKEND_URL` (defaults to `http://localhost:8001`).
-See [memory/PRD.md](./memory/PRD.md) for the full build log and what each test suite covers.
+The integration candidate reported nine isolated verification tests passing in its build environment. This is not evidence of live Stripe, MongoDB or model integration success.
 
-## Cloud deployment
+## Security and financial safeguards
 
-**Nebius AI Cloud (RuntimeOS hackathon target):** one VM with Docker Compose. See [docs/DEPLOY_NEBIUS.md](docs/DEPLOY_NEBIUS.md).
+- Never commit environment files, API keys or signing secrets.
+- Use approved repositories and least-privilege credentials.
+- Keep model inference separate from payment credentials and authorization.
+- Use Stripe sandbox keys only for the reference application.
+- Require persistent storage and verified tenant/customer/subscription bindings before billing.
+- Rotate exposed credentials and review inherited demo endpoints before public deployment.
 
-This build is configured for Render via `render.yaml`: a Python FastAPI API service plus a React static site. Set the secret environment variables in Render before deploying. MongoDB should be a managed MongoDB/Atlas deployment.
+## Roadmap
 
-### Payments
+- [x] Adaptive runtime governance foundation
+- [x] PR review verification and signed receipt prototype
+- [x] Deterministic financial authorization prototype
+- [ ] Validate persistent MongoDB and live model integration
+- [ ] Validate Stripe sandbox meter-to-invoice-to-payment lifecycle
+- [ ] Route reference workflows through the complete MCP governance gateway
+- [ ] Durable webhook processing and automated reconciliation
+- [ ] Automatic SLA credit notes and tenant/subscription binding
+- [ ] Generalized outcome schemas and additional industry adapters
+- [ ] Production security hardening and deployment validation
 
-Billing uses Stripe Checkout Sessions. Configure `STRIPE_SECRET_KEY`, `STRIPE_GROWTH_MONTHLY_PRICE_ID`, `STRIPE_GROWTH_ANNUAL_PRICE_ID`, and `STRIPE_WEBHOOK_SECRET`. Register `https://<your-api-domain>/api/webhook/stripe` in Stripe. Stripe's hosted Checkout Session returns a checkout URL; payment state is synchronized by signed webhooks.
+## Documentation
 
-### Agent memory
+- [RuntimeOS architecture and benchmarks](docs/RUNTIMEOS.md)
+- [Verification and Stripe sandbox runbook](docs/VERIFY_RUNBOOK.md)
+- [Stripe migration notes](docs/STRIPE_MIGRATION.md)
+- [Integration candidate setup](START_HERE.md)
+- [Render deployment](DEPLOY_RENDER.md)
+- [Python SDK](sdks/python/README.md)
+- [TypeScript SDK](sdks/typescript/README.md)
 
-Breeth is the persistent memory provider. MemoryOS exposes `/api/memory/write` and `/api/memory/search`, maps the default Breeth `group_id` to the authenticated organization, and keeps governance/audit state in MongoDB. Configure `BREETH_API_KEY` and optionally `BREETH_BASE_URL`.
+## Project status
 
+AgentFlow.ai is an evolving integration prototype built on the earlier MemoryGate / MemoryOS and RuntimeOS governance foundation. RuntimeOS was developed in the context of the NVIDIA × Nebius hackathon; AgentFlow Verify extends that foundation toward outcome-based billing for the Stripe buildathon. The universal platform is the product direction, not a claim of production readiness or universal compatibility today.
 
-## EmberGround hackathon fast path
-
-The current build can run without MongoDB. Leave `MONGO_URL` empty and the backend uses an in-process Mongo-compatible store. Optional integrations:
-
-- **n8n** — operational automation from governance decisions (`N8N_WEBHOOK_URL`)
-- **Stripe** — checkout and billing (`DODO_PAYMENTS_*`)
-- **Breeth** — semantic agent memory (`BREETH_API_KEY`)
-
-See `HACKATHON_1_HOUR_RUNBOOK.md` for the judge demo flow.
+**AgentFlow.ai — building the trust layer between autonomous intelligence and real-world action.**
