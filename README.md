@@ -188,3 +188,9 @@ The integration candidate reported nine isolated verification tests passing in i
 AgentFlow.ai is an evolving integration prototype built on the earlier MemoryGate / MemoryOS and RuntimeOS governance foundation. RuntimeOS was developed in the context of the NVIDIA × Nebius hackathon; AgentFlow Verify extends that foundation toward outcome-based billing for the Stripe buildathon. The universal platform is the product direction, not a claim of production readiness or universal compatibility today.
 
 **AgentFlow.ai — building the trust layer between autonomous intelligence and real-world action.**
+
+## Verified AI Review
+
+Governed pull request review.
+
+Reviews require validated evidence before billing.
