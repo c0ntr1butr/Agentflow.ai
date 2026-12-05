@@ -29,6 +29,7 @@ class NemotronLLM:
         self.no_think = os.environ.get("NEMOTRON_NO_THINK", "1") == "1"
         self.client = None
         self.native_tools = True
+        self.json_mode = os.environ.get("NEMOTRON_JSON_MODE", "1") == "1"
         self.available: list[str] = []
         self.error = ""
         self.stats = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "latency_ms": 0.0, "errors": 0}
@@ -67,7 +68,7 @@ class NemotronLLM:
         return {"role": "system", "content": ("/no_think\n" if self.no_think else "") + text}
 
     async def chat(self, system: str, messages: list[dict], tools: Optional[list[dict]] = None,
-                   max_tokens: int = 700) -> dict:
+                   max_tokens: int = 700, response_format: Optional[dict] = None) -> dict:
         """One completion. Returns {content, tool_calls, usage, latency_ms, model}."""
         if not self.enabled:
             raise RuntimeError("LLM not configured")
@@ -76,10 +77,16 @@ class NemotronLLM:
         if tools and self.native_tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
+        if response_format and self.json_mode:
+            kwargs["response_format"] = response_format
         t0 = time.perf_counter()
         try:
             resp = await self.client.chat.completions.create(**kwargs)
         except Exception as e:  # noqa: BLE001
+            if response_format and self.json_mode and ("response_format" in str(e).lower() or getattr(e, "status_code", None) == 400):
+                log.warning("response_format rejected by provider; falling back to prompt-only JSON")
+                self.json_mode = False
+                return await self.chat(system, messages, tools, max_tokens, response_format)
             if tools and self.native_tools and "tool" in str(e).lower():
                 log.warning("native tool calling rejected (%s); switching to JSON protocol", e)
                 self.native_tools = False
@@ -94,8 +101,9 @@ class NemotronLLM:
         self.stats["input_tokens"] += usage["input_tokens"]
         self.stats["output_tokens"] += usage["output_tokens"]
         self.stats["latency_ms"] += ms
-        msg = resp.choices[0].message
-        content = _THINK.sub("", msg.content or "").strip()
+        choice = resp.choices[0]
+        msg = choice.message
+        content = strip_think(msg.content or "")
         calls = []
         for tc in (msg.tool_calls or []):
             try:
@@ -104,20 +112,57 @@ class NemotronLLM:
                 args = {"_unparseable": tc.function.arguments}
             calls.append({"id": tc.id, "name": tc.function.name, "arguments": args})
         return {"content": content, "tool_calls": calls, "usage": usage,
-                "latency_ms": round(ms, 1), "model": self.model, "raw_message": msg}
+                "latency_ms": round(ms, 1), "model": self.model, "raw_message": msg,
+                "finish_reason": getattr(choice, "finish_reason", None)}
 
-    async def json(self, system: str, user: str, max_tokens: int = 300) -> tuple[dict, dict]:
-        """Ask for a single JSON object; tolerant of prose around it."""
-        r = await self.chat(system + "\nRespond with a single JSON object only.",
-                            [{"role": "user", "content": user}], max_tokens=max_tokens)
-        return extract_json(r["content"]), r
+    async def json(self, system: str, user: str, max_tokens: int = 300,
+                   feedback: Optional[str] = None) -> tuple[dict, dict]:
+        """Ask for a single JSON object; tolerant of prose/fences around it.
+
+        `feedback` (a short, content-free error description) is appended as a
+        correction request when re-asking after a rejected reply.
+        """
+        messages = [{"role": "user", "content": user}]
+        if feedback:
+            messages.append({"role": "user", "content":
+                             f"Your previous reply was rejected ({feedback}). "
+                             "Reply again with only the corrected JSON object."})
+        r = await self.chat(system + "\nRespond with a single JSON object only. No prose, no code fences.",
+                            messages, max_tokens=max_tokens, response_format={"type": "json_object"})
+        parsed = extract_json(r["content"])
+        # Diagnostics only: sizes and status, never model or prompt content.
+        log.info("llm.json finish=%s output_tokens=%s content_chars=%d parsed=%s keys=%s",
+                 r.get("finish_reason"), r["usage"].get("output_tokens"), len(r["content"]),
+                 bool(parsed), sorted(parsed.keys())[:10] if parsed else [])
+        return parsed, r
+
+
+def strip_think(text: str) -> str:
+    """Remove reasoning blocks, including an unterminated leading <think>."""
+    text = _THINK.sub("", text or "")
+    if "<think>" in text:
+        text = text.split("<think>", 1)[0]
+    return text.replace("</think>", "").strip()
+
+
+_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
 
 
 def extract_json(text: str) -> dict:
-    m = re.search(r"\{.*\}", text or "", re.S)
-    if not m:
-        return {}
+    """Return the first JSON object in text, or {} if none parses."""
+    text = _FENCE.sub("", (text or "").strip())
     try:
-        return json.loads(m.group(0))
+        value = json.loads(text)
+        if isinstance(value, dict):
+            return value
     except json.JSONDecodeError:
-        return {}
+        pass
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r"\{", text):
+        try:
+            value, _ = decoder.raw_decode(text, m.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return {}
