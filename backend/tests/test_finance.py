@@ -316,3 +316,52 @@ def test_legacy_env_binding_no_longer_used_without_verification(monkeypatch):
     sub["customer"] = "cus_other"
     run(db.billing_accounts.delete_many({}))
     assert run(sp.resolve_billing_binding(db, "org1")) is None  # mismatch → not migrated
+
+
+# ---------------- Growth price resolution (server catalog)
+def _price_fake(existing=None, amount=149_900):
+    calls = {"product": 0, "price": 0}
+    def create_price(**kw):
+        calls["price"] += 1
+        return {"id": "price_new", "unit_amount": kw["unit_amount"], "currency": kw["currency"], "recurring": kw["recurring"]}
+    def create_product(**kw):
+        calls["product"] += 1
+        return {"id": "prod_new"}
+    listed = [{"id": existing, "unit_amount": amount, "currency": "usd", "recurring": {"interval": "month"}}] if existing else []
+    fake = ns(Price=ns(list=lambda **kw: {"data": listed}, create=create_price),
+              Product=ns(search=lambda **kw: {"data": []}, create=create_product))
+    return fake, calls
+
+
+@pytest.fixture
+def no_env_price(monkeypatch):
+    monkeypatch.delenv("STRIPE_GROWTH_MONTHLY_PRICE_ID", raising=False)
+    sp._price_cache.clear()
+    yield
+    sp._price_cache.clear()
+
+
+def test_growth_price_env_override(monkeypatch, no_env_price):
+    monkeypatch.setenv("STRIPE_GROWTH_MONTHLY_PRICE_ID", "price_env")
+    assert run(sp.resolve_price_id("growth_monthly")) == "price_env"
+
+
+def test_growth_price_created_once_when_missing(monkeypatch, no_env_price):
+    fake, calls = _price_fake()
+    monkeypatch.setattr(sp, "stripe_client", lambda: (fake, "k"))
+    assert run(sp.resolve_price_id("growth_monthly")) == "price_new"
+    assert run(sp.resolve_price_id("growth_monthly")) == "price_new"
+    assert calls == {"product": 1, "price": 1}
+
+
+def test_growth_price_reused_by_lookup_key(monkeypatch, no_env_price):
+    fake, calls = _price_fake(existing="price_existing")
+    monkeypatch.setattr(sp, "stripe_client", lambda: (fake, "k"))
+    assert run(sp.resolve_price_id("growth_monthly")) == "price_existing" and calls["price"] == 0
+
+
+def test_growth_price_mismatch_refused(monkeypatch, no_env_price):
+    fake, _ = _price_fake(existing="price_bad", amount=100)
+    monkeypatch.setattr(sp, "stripe_client", lambda: (fake, "k"))
+    with pytest.raises(HTTPException):
+        run(sp.resolve_price_id("growth_monthly"))

@@ -26,6 +26,14 @@ REVIEW_UNIT_AMOUNT = 500
 REVIEW_CURRENCY = 'usd'
 PLAN_LABEL = '$5 per verified PR review'
 GROWTH_PACKAGES = {'growth_monthly': 'month', 'growth_annual': 'year'}
+# Server-controlled Growth catalog. Used when no price ID is configured: the price is
+# found by lookup_key in Stripe, or created once with exactly these amounts.
+PLAN_CATALOG = {
+    'growth_monthly': {'lookup_key': 'agentflow_growth_monthly', 'unit_amount': 149_900, 'interval': 'month'},
+    'growth_annual': {'lookup_key': 'agentflow_growth_annual', 'unit_amount': 1_499_000, 'interval': 'year'},
+}
+GROWTH_PRODUCT_NAME = 'AgentFlow.ai Growth'
+_price_cache = {}
 FINALIZED_INVOICE_STATES = {'open', 'paid', 'uncollectible', 'void'}
 SUBSCRIPTION_EVENTS = {'customer.subscription.created', 'customer.subscription.updated', 'customer.subscription.deleted',
                        'customer.subscription.paused', 'customer.subscription.resumed'}
@@ -44,6 +52,37 @@ def stripe_client():
         raise HTTPException(503, 'Configure a Stripe sandbox secret key.')
     import stripe
     return stripe, key
+
+
+async def resolve_price_id(package: str) -> str:
+    """Price for a package: env override, else the server catalog in Stripe (found or created)."""
+    configured = os.getenv(PRICE_ENV.get(package, ''), '')
+    if configured.startswith('price_') or package not in PLAN_CATALOG:
+        return configured
+    if package in _price_cache:
+        return _price_cache[package]
+    spec = PLAN_CATALOG[package]
+    stripe, key = stripe_client()
+    found = await asyncio.to_thread(stripe.Price.list, api_key=key, lookup_keys=[spec['lookup_key']], active=True, limit=1)
+    data = _get(found, 'data', []) or []
+    if data:
+        price = data[0]
+    else:
+        products = await asyncio.to_thread(stripe.Product.search, api_key=key, query="metadata['agentflow_plan']:'growth'", limit=1)
+        product = (_get(products, 'data', []) or [None])[0]
+        if not product:
+            product = await asyncio.to_thread(stripe.Product.create, api_key=key, name=GROWTH_PRODUCT_NAME,
+                                              metadata={'agentflow_plan': 'growth'}, idempotency_key='agentflow-product-growth')
+        price = await asyncio.to_thread(stripe.Price.create, api_key=key, product=_get(product, 'id'), currency='usd',
+                                        unit_amount=spec['unit_amount'], recurring={'interval': spec['interval']},
+                                        lookup_key=spec['lookup_key'], metadata={'agentflow_plan': package},
+                                        idempotency_key=f"agentflow-price-{spec['lookup_key']}")
+        logger.info('Created Stripe price for %s', package)
+    if _get(price, 'unit_amount') != spec['unit_amount'] or _get(price, 'currency') != 'usd' \
+            or _get(_get(price, 'recurring', {}), 'interval') != spec['interval']:
+        raise HTTPException(503, f"Stripe price '{spec['lookup_key']}' does not match the server catalog.")
+    _price_cache[package] = _get(price, 'id')
+    return _price_cache[package]
 
 
 def return_origin():
@@ -217,7 +256,12 @@ async def _verify_metered_activation(stripe, key, session, record) -> Optional[d
 async def _verify_growth_activation(stripe, key, session, record) -> Optional[dict]:
     """Verify a paid fixed-price Growth subscription checkout before activating the plan."""
     package = record.get('package_id')
-    expected_price = os.getenv(PRICE_ENV.get(package, ''), '')
+    try:
+        expected_price = await resolve_price_id(package) if package in GROWTH_PACKAGES else ''
+    except Exception as e:  # fail closed: no verified price, no activation
+        logger.warning('Growth price unavailable during verification: %s', type(e).__name__)
+        return None
+
     metadata = _get(session, 'metadata', {}) or {}
     if not (
         package in GROWTH_PACKAGES and expected_price.startswith('price_')
@@ -412,7 +456,11 @@ def register_stripe_routes(api, db, require_role):
     @api.post('/payments/checkout')
     async def checkout(body: CheckoutIn, user=Depends(require_role("admin"))):
         stripe, key = stripe_client()
-        price = os.getenv(PRICE_ENV[body.package_id], '')
+        try:
+            price = await resolve_price_id(body.package_id)
+        except stripe.StripeError:
+            logger.exception('Stripe price lookup failed')
+            raise HTTPException(502, 'Stripe price lookup failed.')
         if not price.startswith('price_'):
             raise HTTPException(503, 'Stripe price not configured.')
         org_id = user['org_id']
@@ -492,8 +540,7 @@ def register_stripe_routes(api, db, require_role):
         return {
             'growth': {'status': account.get('growth_status') or 'none', 'active': account.get('growth_status') in ('active', 'trialing'),
                        'interval': account.get('growth_interval'), 'activated_at': account.get('growth_activated_at'),
-                       'annual_available': os.getenv(PRICE_ENV['growth_annual'], '').startswith('price_'),
-                       'monthly_available': os.getenv(PRICE_ENV['growth_monthly'], '').startswith('price_')},
+                       'annual_available': True, 'monthly_available': True},
             'plan': {'id': 'verified_reviews', 'label': PLAN_LABEL, 'unit_amount': REVIEW_UNIT_AMOUNT, 'currency': REVIEW_CURRENCY,
                      'price_configured': os.getenv(PRICE_ENV['verified_reviews'], '').startswith('price_')},
             'subscription': {'status': account.get('subscription_status') or 'none', 'subscribed': is_subscribed(account),

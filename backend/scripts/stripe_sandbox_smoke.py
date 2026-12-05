@@ -37,11 +37,23 @@ tag = 'agentflow-smoke-' + uuid.uuid4().hex[:8]
 cleanup = []
 
 
+LOOKUP = {'STRIPE_GROWTH_MONTHLY_PRICE_ID': 'agentflow_growth_monthly', 'STRIPE_GROWTH_ANNUAL_PRICE_ID': 'agentflow_growth_annual'}
+
+
+def price_id(env):
+    pid = os.getenv(env, '')
+    if pid.startswith('price_'):
+        return pid
+    if env in LOOKUP:  # server creates these on first checkout if no env override
+        found = stripe.Price.list(lookup_keys=[LOOKUP[env]], active=True, limit=1).data
+        assert found, f'{env} not set and no price with lookup_key {LOOKUP[env]} yet (click Subscribe once to create it)'
+        return found[0].id
+    raise AssertionError(f'{env} not set')
+
+
 def price(env, interval=None, metered=False, amount=None):
     def run():
-        pid = os.getenv(env, '')
-        assert pid.startswith('price_'), f'{env} not set'
-        p = stripe.Price.retrieve(pid)
+        p = stripe.Price.retrieve(price_id(env))
         assert p.active, 'price inactive'
         assert p.recurring, 'price is not recurring'
         if interval:
@@ -60,8 +72,7 @@ def price(env, interval=None, metered=False, amount=None):
 
 
 check('Growth monthly price ($1,499/mo)', price('STRIPE_GROWTH_MONTHLY_PRICE_ID', 'month', amount=149_900))
-if os.getenv('STRIPE_GROWTH_ANNUAL_PRICE_ID'):
-    check('Growth annual price', price('STRIPE_GROWTH_ANNUAL_PRICE_ID', 'year'))
+check('Growth annual price ($14,990/yr)', price('STRIPE_GROWTH_ANNUAL_PRICE_ID', 'year', amount=1_499_000))
 check('Verify metered price ($5) + meter', price('STRIPE_REVIEW_PRICE_ID', metered=True, amount=500))
 
 state = {}
@@ -81,7 +92,7 @@ origin = os.getenv('STRIPE_RETURN_ORIGIN', 'http://localhost:3000').rstrip('/')
 
 def growth_checkout():
     s = stripe.checkout.Session.create(mode='subscription', customer=state['customer'], payment_method_types=['card'],
-                                       line_items=[{'price': os.environ['STRIPE_GROWTH_MONTHLY_PRICE_ID'], 'quantity': 1}],
+                                       line_items=[{'price': price_id('STRIPE_GROWTH_MONTHLY_PRICE_ID'), 'quantity': 1}],
                                        success_url=f'{origin}/pricing/success?checkout_ref=smoke', cancel_url=f'{origin}/pricing',
                                        metadata={'checkout_ref': 'smoke', 'package_id': 'growth_monthly'})
     cleanup.append(lambda: stripe.checkout.Session.expire(s.id))
