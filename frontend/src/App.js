@@ -56,6 +56,7 @@ function Protected({ children }) {
           <input className="bg-transparent border hairline rounded p-3 w-full" type="email" required placeholder="Email" value={email} onChange={e=>setEmail(e.target.value)}/>
           <input className="bg-transparent border hairline rounded p-3 w-full" type="password" required placeholder="Password" value={password} onChange={e=>setPassword(e.target.value)}/>
           <button className="btn-primary w-full">Sign in</button><p role="alert">{error}</p>
+          <p className="text-xs text-neutral-500" data-testid="judge-demo-hint">Judges: sign in with the judge demo credentials provided with the submission. That account is in a separate, isolated demo workspace.</p>
         </form>
       </div>
     );

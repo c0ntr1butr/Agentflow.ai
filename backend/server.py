@@ -1727,6 +1727,57 @@ async def _seed_demo():
             "created_at": now_utc().isoformat(),
         })
 
+    await _seed_org_samples(org_id)
+
+
+async def _seed_judge_demo():
+    """Isolated judge demo tenant.
+
+    Disabled unless JUDGE_DEMO_ENABLED=1 and a dedicated JUDGE_DEMO_PASSWORD is set.
+    The judge user lives in its own organization (never the admin org), has the
+    'editor' role (no billing, member or key administration), and signs in through
+    the normal /auth/login flow, so every endpoint keeps its org_id scoping.
+    No credential is ever hard-coded or sent to the browser.
+    """
+    if os.environ.get("JUDGE_DEMO_ENABLED") != "1":
+        return None
+    email = os.environ.get("JUDGE_DEMO_EMAIL", "judge@demo.agentflow.local").strip().lower()
+    password = os.environ.get("JUDGE_DEMO_PASSWORD", "")
+    admin_email = os.environ.get("ADMIN_EMAIL", "admin@sentinel.ai").lower()
+    if len(password) < 12 or password == os.environ.get("ADMIN_PASSWORD") or email == admin_email:
+        logger.warning("Judge demo disabled: set a distinct JUDGE_DEMO_EMAIL and a JUDGE_DEMO_PASSWORD of 12+ chars that differs from ADMIN_PASSWORD.")
+        return None
+    org_name = os.environ.get("JUDGE_DEMO_ORG_NAME", "Judge Demo (isolated)")
+    existing = await db.users.find_one({"email": email})
+    if existing:
+        org = await db.orgs.find_one({"id": existing["org_id"]})
+        if not org or not org.get("judge_demo"):
+            # Never repurpose a real account as the judge account.
+            logger.warning("Judge demo disabled: %s belongs to a non-demo organization.", email)
+            return None
+        update = {"role": "editor"}
+        if not verify_password(password, existing["password_hash"]):
+            update["password_hash"] = hash_password(password)
+        await db.users.update_one({"email": email}, {"$set": update})
+        org_id = existing["org_id"]
+    else:
+        org_id = new_id()
+        user_id = new_id()
+        await db.orgs.insert_one({
+            "id": org_id, "name": org_name, "owner_user_id": user_id, "judge_demo": True,
+            "api_key": "sk_gov_" + uuid.uuid4().hex,
+            "created_at": now_utc().isoformat(),
+        })
+        await db.users.insert_one({
+            "id": user_id, "org_id": org_id, "email": email, "name": "Judge",
+            "role": "editor", "password_hash": hash_password(password),
+            "created_at": now_utc().isoformat(),
+        })
+    await _seed_org_samples(org_id)
+    return org_id
+
+
+async def _seed_org_samples(org_id: str):
     # Only seed sample data if the org has none.
     if await db.agents.count_documents({"org_id": org_id}) > 0:
         return
@@ -1784,12 +1835,15 @@ async def _seed_demo():
 async def _startup():
     await _ensure_indexes()
     await _seed_demo()
+    judge_org_id = await _seed_judge_demo()
     if os.environ.get("RUNTIMEOS_ENABLED", "1") == "1":
         if not os.environ.get("RUNTIMEOS_BANK_TOKEN"):
             os.environ["RUNTIMEOS_BANK_TOKEN"] = "bnk_sandbox_" + secrets.token_hex(8)
         await runtime.start()
         demo = await _demo_user()
         await runtime.ensure_agents(demo["org_id"])
+        if judge_org_id:
+            await runtime.ensure_agents(judge_org_id)
         logger.info("RuntimeOS ready: %d MCP servers, %d tools, llm=%s langsmith=%s",
                     len(runtime.registry.servers), len(runtime.registry.tools),
                     runtime.llm.model or "disabled", bool(os.environ.get("LANGSMITH_API_KEY")))

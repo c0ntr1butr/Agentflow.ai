@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { PublicShell } from "./PublicShell";
-import { API } from "@/lib/api";
+import api from "@/lib/api";
 import { CheckCircle2, XCircle, Loader2, ArrowRight, Rocket } from "lucide-react";
 
-const MAX_ATTEMPTS = 10;
+const MAX_ATTEMPTS = 15;
 const POLL_MS = 2000;
 
 export default function PricingSuccess() {
@@ -16,6 +16,8 @@ export default function PricingSuccess() {
     amount_total: 0,
     currency: "usd",
     package_id: "",
+    activation: "",
+    message: "",
   });
 
   useEffect(() => {
@@ -26,9 +28,8 @@ export default function PricingSuccess() {
     const poll = async (attempt) => {
       if (cancelled) return;
       try {
-        const r = await fetch(`${API}/payments/status/${checkoutRef}`);
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const d = await r.json();
+        // Authenticated request: cookie + bearer token (status is tenant-scoped).
+        const { data: d } = await api.get(`/payments/status/${encodeURIComponent(checkoutRef)}`);
         if (cancelled) return;
         if (["paid", "active"].includes(d.payment_status)) {
           setState({
@@ -37,25 +38,32 @@ export default function PricingSuccess() {
             amount_total: d.amount_total,
             currency: d.currency,
             package_id: d.package_id,
+            activation: d.activation || "",
+            message: d.message || "",
           });
           return;
         }
-        if (d.status === "expired" || d.payment_status === "failed") {
+        if (d.payment_status === "failed") {
           setState((s) => ({ ...s, phase: "failed", attempts: attempt }));
           return;
         }
-        if (attempt >= MAX_ATTEMPTS) {
-          setState((s) => ({ ...s, phase: "timeout", attempts: attempt }));
-          return;
-        }
-        timer = setTimeout(() => poll(attempt + 1), POLL_MS);
       } catch (e) {
-        if (attempt >= MAX_ATTEMPTS) {
-          setState((s) => ({ ...s, phase: "timeout", attempts: attempt }));
+        if (cancelled) return;
+        const code = e?.response?.status;
+        if (code === 401 || code === 403) {
+          setState((s) => ({ ...s, phase: "auth", attempts: attempt }));
           return;
         }
-        timer = setTimeout(() => poll(attempt + 1), POLL_MS);
+        if (code === 404) {
+          setState((s) => ({ ...s, phase: "missing", attempts: attempt }));
+          return;
+        }
       }
+      if (attempt >= MAX_ATTEMPTS) {
+        setState((s) => ({ ...s, phase: "timeout", attempts: attempt }));
+        return;
+      }
+      timer = setTimeout(() => poll(attempt + 1), POLL_MS);
     };
     poll(0);
 
@@ -64,6 +72,8 @@ export default function PricingSuccess() {
       if (timer) clearTimeout(timer);
     };
   }, [checkoutRef]);
+
+  const isMetered = state.activation === "metered_subscription";
 
   return (
     <PublicShell>
@@ -88,18 +98,25 @@ export default function PricingSuccess() {
               <CheckCircle2 size={28} className="text-emerald-300" />
             </div>
             <h1 className="font-display text-4xl tracking-tight mt-6" data-testid="pricing-success-heading">
-              Subscription confirmed
+              {isMetered ? "Subscription activated — $5 per verified outcome" : "Subscription confirmed"}
             </h1>
-            <p className="text-neutral-400 mt-4 max-w-md mx-auto leading-relaxed">
-              Checkout total:{" "}
-              <span className="font-mono-plex text-cyan-300">
-                {new Intl.NumberFormat("en-US", {
-                  style: "currency",
-                  currency: (state.currency || "usd").toUpperCase(),
-                }).format((state.amount_total || 0) / 100)}
-              </span>{" "}
-              at checkout. Usage-based charges will appear on your Stripe invoice.
-            </p>
+            {isMetered ? (
+              <p className="text-neutral-400 mt-4 max-w-md mx-auto leading-relaxed" data-testid="pricing-success-metered">
+                No upfront charge. Your card is on file and each verified outcome is billed at{" "}
+                <span className="font-mono-plex text-cyan-300">$5.00</span> on your Stripe invoice.
+              </p>
+            ) : (
+              <p className="text-neutral-400 mt-4 max-w-md mx-auto leading-relaxed">
+                Checkout total:{" "}
+                <span className="font-mono-plex text-cyan-300">
+                  {new Intl.NumberFormat("en-US", {
+                    style: "currency",
+                    currency: (state.currency || "usd").toUpperCase(),
+                  }).format((state.amount_total || 0) / 100)}
+                </span>{" "}
+                at checkout. Usage-based charges will appear on your Stripe invoice.
+              </p>
+            )}
             <div className="mt-10 flex items-center justify-center gap-3">
               <Link to="/console" className="btn-primary flex items-center gap-2" data-testid="pricing-success-console">
                 Open the console <ArrowRight size={14} />
@@ -121,17 +138,25 @@ export default function PricingSuccess() {
           </>
         )}
 
-        {(state.phase === "failed" || state.phase === "timeout" || state.phase === "missing") && (
+        {(state.phase === "failed" || state.phase === "timeout" || state.phase === "missing" || state.phase === "auth") && (
           <>
             <div className="w-16 h-16 rounded-full border border-rose-500/40 bg-rose-500/[0.08] flex items-center justify-center mx-auto">
               <XCircle size={28} className="text-rose-300" />
             </div>
             <h1 className="font-display text-4xl tracking-tight mt-6">
-              {state.phase === "missing" ? "No session found" : "Payment not completed"}
+              {state.phase === "missing"
+                ? "No session found"
+                : state.phase === "auth"
+                ? "Sign in to confirm your subscription"
+                : state.phase === "timeout"
+                ? "Still confirming with Stripe"
+                : "Payment not completed"}
             </h1>
             <p className="text-neutral-400 mt-4 max-w-md mx-auto">
-              {state.phase === "timeout"
-                ? "We couldn't confirm the payment in time. Check your email for a Stripe receipt or contact us."
+              {state.phase === "auth"
+                ? "Your console session has expired. Sign in from the console, then reopen this page."
+                : state.phase === "timeout"
+                ? "Stripe hasn't confirmed the checkout yet. Refresh this page in a moment or check your Stripe email."
                 : "The checkout was cancelled or failed. You can try again from the pricing page."}
             </p>
             <div className="mt-8 flex items-center justify-center gap-3">
