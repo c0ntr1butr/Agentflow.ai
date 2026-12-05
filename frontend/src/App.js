@@ -1,6 +1,7 @@
 import {useState} from "react";
 import api from "@/lib/api";
 import Verify from "@/pages/Verify";
+import Billing from "@/pages/Billing";
 import "@/App.css";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider, useAuth } from "@/lib/auth";
@@ -107,6 +108,7 @@ function App() {
             >
               <Route index element={<Overview />} />
               <Route path="verify" element={<Verify />} />
+              <Route path="billing" element={<Billing />} />
               <Route path="workspace" element={<Workspace />} />
               <Route path="mcp" element={<McpRegistry />} />
               <Route path="approvals" element={<Approvals />} />

@@ -1,8 +1,15 @@
-"""Stripe-only sandbox checkout. No agent receives payment credentials."""
+"""Stripe sandbox billing: Checkout, per-organization billing accounts, invoices,
+Customer Portal and webhooks. No agent receives payment credentials.
+
+Price and meter are server-controlled (env). Each organization gets its own
+Stripe customer and subscription, persisted in `billing_accounts` and resolved
+from the authenticated user's org_id, never from client input.
+"""
 import os
 import secrets
 import asyncio
 import logging
+import time
 from fastapi import HTTPException, Request, Depends
 from pydantic import BaseModel
 from typing import Literal, Optional
@@ -17,8 +24,14 @@ PRICE_ENV = {
 # verified_reviews is a metered subscription: $5.00 USD per verified outcome, billed in arrears.
 REVIEW_UNIT_AMOUNT = 500
 REVIEW_CURRENCY = 'usd'
+PLAN_LABEL = '$5 per verified PR review'
 # Final states are never re-evaluated by the status endpoint.
 FINAL_STATES = {'paid', 'active', 'failed'}
+FINALIZED_INVOICE_STATES = {'open', 'paid', 'uncollectible', 'void'}
+SUBSCRIPTION_EVENTS = {'customer.subscription.created', 'customer.subscription.updated', 'customer.subscription.deleted',
+                       'customer.subscription.paused', 'customer.subscription.resumed'}
+INVOICE_EVENTS = {'invoice.created', 'invoice.finalized', 'invoice.updated', 'invoice.paid', 'invoice.payment_failed',
+                  'invoice.payment_succeeded', 'invoice.voided', 'invoice.marked_uncollectible'}
 
 
 class CheckoutIn(BaseModel):
@@ -32,6 +45,10 @@ def stripe_client():
         raise HTTPException(503, 'Configure a Stripe sandbox secret key.')
     import stripe
     return stripe, key
+
+
+def return_origin():
+    return os.getenv('STRIPE_RETURN_ORIGIN', 'http://localhost:3000').rstrip('/')
 
 
 def _get(obj, name, default=None):
@@ -52,6 +69,56 @@ def _ref_id(value):
     return _get(value, 'id')
 
 
+# ---------------------------------------------------------------- billing accounts
+async def get_billing_account(db, org_id: str) -> Optional[dict]:
+    return await db.billing_accounts.find_one({'org_id': org_id}, {'_id': 0})
+
+
+def is_subscribed(account: Optional[dict]) -> bool:
+    return bool(account and account.get('subscription_status') == 'active'
+                and account.get('stripe_customer_id') and account.get('stripe_subscription_id'))
+
+
+async def resolve_billing_binding(db, org_id: str) -> Optional[dict]:
+    """Return {customer, subscription, source} for metering this org, or None.
+
+    Normal SaaS customers use their own persisted billing account. The legacy
+    single-tenant env binding is kept only as a fallback for the configured org.
+    """
+    account = await get_billing_account(db, org_id)
+    if is_subscribed(account):
+        return {'customer': account['stripe_customer_id'], 'subscription': account['stripe_subscription_id'], 'source': 'account'}
+    legacy_org = os.getenv('VERIFY_BILLING_ORG_ID', '')
+    customer = os.getenv('VERIFY_STRIPE_CUSTOMER_ID', '')
+    subscription = os.getenv('VERIFY_STRIPE_SUBSCRIPTION_ID', '')
+    if legacy_org and org_id == legacy_org and customer and subscription:
+        return {'customer': customer, 'subscription': subscription, 'source': 'legacy_env'}
+    return None
+
+
+async def ensure_customer(db, stripe, key, org_id: str) -> str:
+    """One Stripe customer per organization, created server-side and persisted."""
+    account = await get_billing_account(db, org_id)
+    if account and account.get('stripe_customer_id'):
+        return account['stripe_customer_id']
+    org = await db.orgs.find_one({'id': org_id}, {'_id': 0, 'name': 1}) or {}
+    params = dict(api_key=key, name=(org.get('name') or 'AgentFlow organization')[:200], metadata={'org_id': org_id, 'app': 'agentflow'})
+    try:
+        customer = await asyncio.to_thread(stripe.Customer.create, idempotency_key=f'agentflow-org-customer-{org_id}', **params)
+    except stripe.IdempotencyError:
+        customer = await asyncio.to_thread(stripe.Customer.create, **params)
+    # Only set if still empty, so concurrent requests converge on one customer.
+    await db.billing_accounts.update_one(
+        {'org_id': org_id, 'stripe_customer_id': {'$in': [None, '']}},
+        {'$set': {'stripe_customer_id': customer.id, 'updated_at': time.time()}})
+    await db.billing_accounts.update_one(
+        {'org_id': org_id},
+        {'$setOnInsert': {'org_id': org_id, 'stripe_customer_id': customer.id, 'subscription_status': 'none', 'created_at': time.time()}},
+        upsert=True)
+    return (await get_billing_account(db, org_id))['stripe_customer_id']
+
+
+# ---------------------------------------------------------------- checkout reconciliation
 async def _verify_metered_activation(stripe, key, session, record) -> Optional[dict]:
     """Verify a zero-upfront metered subscription checkout.
 
@@ -76,11 +143,17 @@ async def _verify_metered_activation(stripe, key, session, record) -> Optional[d
     customer_id = _ref_id(_get(session, 'customer'))
     if not subscription_id or not customer_id:
         return None
+    # Ownership: the checkout must use the customer we created for this org.
+    if record.get('stripe_customer_id') and customer_id != record['stripe_customer_id']:
+        return None
 
     sub = await asyncio.to_thread(stripe.Subscription.retrieve, subscription_id, api_key=key)
     if _get(sub, 'status') != 'active' or _ref_id(_get(sub, 'customer')) != customer_id:
         return None
-    if _get(_get(sub, 'metadata', {}), 'checkout_ref') != record.get('checkout_ref'):
+    sub_meta = _get(sub, 'metadata', {})
+    if _get(sub_meta, 'checkout_ref') != record.get('checkout_ref'):
+        return None
+    if _get(sub_meta, 'org_id') and record.get('org_id') and _get(sub_meta, 'org_id') != record['org_id']:
         return None
 
     items = _get(_get(sub, 'items', {}), 'data', []) or []
@@ -143,6 +216,22 @@ async def reconcile_session(stripe, key, session, record) -> dict:
     return update
 
 
+async def apply_reconciliation(db, record: dict, update: dict):
+    """Persist a reconciliation result and, on activation, the org's billing account."""
+    await db.payment_transactions.update_one(
+        {'provider': 'stripe', 'session_id': record['session_id'], 'org_id': record['org_id']}, {'$set': update})
+    if update.get('activation') == 'metered_subscription':
+        await db.billing_accounts.update_one(
+            {'org_id': record['org_id']},
+            {'$set': {'stripe_customer_id': update['stripe_customer_id'],
+                      'stripe_subscription_id': update['stripe_subscription_id'],
+                      'subscription_status': 'active', 'plan': 'verified_reviews',
+                      'price_id': os.getenv(PRICE_ENV['verified_reviews'], ''),
+                      'activated_at': record.get('activated_at') or time.time(), 'updated_at': time.time()},
+             '$setOnInsert': {'org_id': record['org_id'], 'created_at': time.time()}},
+            upsert=True)
+
+
 def _public_status(record: dict) -> dict:
     out = {k: record.get(k) for k in ('payment_status', 'amount_total', 'currency', 'package_id', 'provider', 'subscription_status', 'activation')}
     if record.get('activation') == 'metered_subscription':
@@ -150,6 +239,67 @@ def _public_status(record: dict) -> dict:
     return out
 
 
+# ---------------------------------------------------------------- invoices
+def _invoice_subscription(inv):
+    sub = _ref_id(_get(inv, 'subscription'))
+    if sub:
+        return sub
+    details = _get(_get(inv, 'parent', {}), 'subscription_details', {})
+    return _ref_id(_get(details, 'subscription'))
+
+
+def _invoice_usage_period(inv):
+    """Usage period covered by the invoice's line items (metered usage is billed in arrears)."""
+    starts, ends = [], []
+    for line in _get(_get(inv, 'lines', {}), 'data', []) or []:
+        period = _get(line, 'period', {})
+        if _get(period, 'start') and _get(period, 'end'):
+            starts.append(_get(period, 'start')); ends.append(_get(period, 'end'))
+    if starts:
+        return min(starts), max(ends)
+    return _get(inv, 'period_start'), _get(inv, 'period_end')
+
+
+def invoice_doc(inv, org_id: str) -> dict:
+    usage_start, usage_end = _invoice_usage_period(inv)
+    return {
+        'id': _get(inv, 'id'), 'org_id': org_id, 'number': _get(inv, 'number'), 'status': _get(inv, 'status'),
+        'created': _get(inv, 'created'), 'currency': _get(inv, 'currency'),
+        'amount_due': _get(inv, 'amount_due', 0), 'amount_paid': _get(inv, 'amount_paid', 0),
+        'amount_remaining': _get(inv, 'amount_remaining', 0), 'total': _get(inv, 'total', 0),
+        'hosted_invoice_url': _get(inv, 'hosted_invoice_url'), 'invoice_pdf': _get(inv, 'invoice_pdf'),
+        'customer': _ref_id(_get(inv, 'customer')), 'subscription': _invoice_subscription(inv),
+        'usage_period_start': usage_start, 'usage_period_end': usage_end,
+        'attempted': _get(inv, 'attempted', False), 'updated_at': time.time(),
+    }
+
+
+async def store_invoice(db, inv, org_id: str) -> dict:
+    doc = invoice_doc(inv, org_id)
+    await db.stripe_invoices.update_one({'_id': doc['id']}, {'$set': doc}, upsert=True)
+    return doc
+
+
+def outcome_status(receipt: dict, invoices: list) -> str:
+    """Billing lifecycle of a receipt: not_billable → authorized → pending → metered → invoiced → paid."""
+    if receipt.get('decision') != 'ALLOW' or receipt.get('billing_status') == 'not_billable':
+        return 'not_billable'
+    status = receipt.get('billing_status')
+    if status == 'ready':
+        return 'authorized'
+    if status == 'pending':
+        return 'pending'
+    if status != 'metered':
+        return status or 'unknown'
+    at = receipt.get('metered_at') or receipt.get('created_at') or 0
+    for inv in invoices:
+        if inv.get('status') in FINALIZED_INVOICE_STATES - {'void'} and inv.get('usage_period_start') and inv.get('usage_period_end') \
+                and inv['usage_period_start'] <= at < inv['usage_period_end']:
+            return 'paid' if inv.get('status') == 'paid' else 'invoiced'
+    return 'metered'
+
+
+# ---------------------------------------------------------------- routes
 def register_stripe_routes(api, db, require_role):
     @api.post('/payments/checkout')
     async def checkout(body: CheckoutIn, user=Depends(require_role("admin"))):
@@ -157,22 +307,34 @@ def register_stripe_routes(api, db, require_role):
         price = os.getenv(PRICE_ENV[body.package_id], '')
         if not price.startswith('price_'):
             raise HTTPException(503, 'Stripe price not configured.')
-        origin = os.getenv('STRIPE_RETURN_ORIGIN', 'http://localhost:3000').rstrip('/')
+        org_id = user['org_id']
+        if body.package_id == 'verified_reviews' and is_subscribed(await get_billing_account(db, org_id)):
+            raise HTTPException(409, 'This organization already has an active AgentFlow Verify subscription. Use Manage Billing.')
+        origin = return_origin()
         ref = secrets.token_urlsafe(24)
         item = {'price': price}
         if body.package_id != 'verified_reviews':
             item['quantity'] = 1
         try:
-            session = await asyncio.to_thread(stripe.checkout.Session.create, api_key=key, mode='subscription', payment_method_types=['card'], line_items=[item], success_url=f'{origin}/pricing/success?checkout_ref={ref}', cancel_url=f'{origin}/pricing', metadata={'checkout_ref':ref, 'package_id':body.package_id}, subscription_data={'metadata':{'checkout_ref':ref}}, idempotency_key=ref)
+            customer_id = await ensure_customer(db, stripe, key, org_id)
+            session = await asyncio.to_thread(
+                stripe.checkout.Session.create, api_key=key, mode='subscription', customer=customer_id,
+                payment_method_types=['card'], line_items=[item],
+                success_url=f'{origin}/pricing/success?checkout_ref={ref}', cancel_url=f'{origin}/pricing',
+                metadata={'checkout_ref': ref, 'package_id': body.package_id, 'org_id': org_id},
+                subscription_data={'metadata': {'checkout_ref': ref, 'org_id': org_id}}, idempotency_key=ref)
         except stripe.StripeError:
+            logger.exception('Stripe checkout creation failed')
             raise HTTPException(502, 'Stripe checkout unavailable.')
-        await db.payment_transactions.insert_one({'org_id':user['org_id'],'provider':'stripe','session_id':session.id,'checkout_ref':ref,'package_id':body.package_id,'payment_status':'initiated','currency':'usd'})
-        return {'url':session.url,'session_id':session.id,'checkout_ref':ref,'provider':'stripe'}
+        await db.payment_transactions.insert_one({'org_id': org_id, 'provider': 'stripe', 'session_id': session.id, 'checkout_ref': ref,
+                                                  'package_id': body.package_id, 'payment_status': 'initiated', 'currency': 'usd',
+                                                  'stripe_customer_id': customer_id, 'created_at': time.time()})
+        return {'url': session.url, 'session_id': session.id, 'checkout_ref': ref, 'provider': 'stripe'}
 
     @api.get('/payments/status/{ref}')
     async def status(ref: str, user=Depends(require_role("viewer"))):
         # Tenant check: the record must belong to the caller's organization.
-        record = await db.payment_transactions.find_one({'checkout_ref':ref,'provider':'stripe','org_id':user['org_id']}, {'_id':0})
+        record = await db.payment_transactions.find_one({'checkout_ref': ref, 'provider': 'stripe', 'org_id': user['org_id']}, {'_id': 0})
         if not record:
             raise HTTPException(404, 'Checkout not found.')
         if record.get('payment_status') not in FINAL_STATES and record.get('session_id'):
@@ -182,7 +344,7 @@ def register_stripe_routes(api, db, require_role):
                 session = await asyncio.to_thread(stripe.checkout.Session.retrieve, record['session_id'], api_key=key)
                 if _get(session, 'id') == record['session_id']:
                     update = await reconcile_session(stripe, key, session, record)
-                    await db.payment_transactions.update_one({'provider':'stripe','session_id':record['session_id'],'org_id':user['org_id']}, {'$set':update})
+                    await apply_reconciliation(db, record, update)
                     record.update(update)
             except HTTPException:
                 pass
@@ -190,28 +352,135 @@ def register_stripe_routes(api, db, require_role):
                 logger.exception('Stripe status reconciliation failed')
         return _public_status(record)
 
+    @api.get('/billing/summary')
+    async def billing_summary(user=Depends(require_role("viewer"))):
+        org_id = user['org_id']
+        account = await get_billing_account(db, org_id) or {}
+        receipts = await db.verify_receipts.find({'org_id': org_id}, {'_id': 0, 'decision': 1, 'billing_status': 1, 'units': 1,
+                                                                       'metered_at': 1, 'created_at': 1}).to_list(5000)
+        invoices = await db.stripe_invoices.find({'org_id': org_id}, {'_id': 0}).to_list(500)
+        counts = {k: 0 for k in ('not_billable', 'authorized', 'pending', 'metered', 'invoiced', 'paid')}
+        for r in receipts:
+            s = outcome_status(r, invoices)
+            counts[s] = counts.get(s, 0) + 1
+        verified = sum(1 for r in receipts if r.get('decision') == 'ALLOW')
+        blocked = sum(1 for r in receipts if r.get('decision') == 'BLOCK')
+        upcoming = None
+        if is_subscribed(account):
+            try:
+                stripe, key = stripe_client()
+                preview = await asyncio.to_thread(stripe.Invoice.create_preview, api_key=key,
+                                                  customer=account['stripe_customer_id'], subscription=account['stripe_subscription_id'])
+                upcoming = {'amount_due': _get(preview, 'amount_due', 0), 'total': _get(preview, 'total', 0),
+                            'currency': _get(preview, 'currency'), 'period_start': _invoice_usage_period(preview)[0],
+                            'period_end': _invoice_usage_period(preview)[1], 'next_payment_attempt': _get(preview, 'next_payment_attempt')}
+            except HTTPException:
+                pass
+            except Exception as e:
+                logger.warning('Stripe upcoming invoice preview unavailable: %s', type(e).__name__)
+        binding = await resolve_billing_binding(db, org_id)
+        return {
+            'plan': {'id': 'verified_reviews', 'label': PLAN_LABEL, 'unit_amount': REVIEW_UNIT_AMOUNT, 'currency': REVIEW_CURRENCY,
+                     'price_configured': os.getenv(PRICE_ENV['verified_reviews'], '').startswith('price_')},
+            'subscription': {'status': account.get('subscription_status') or 'none', 'subscribed': is_subscribed(account),
+                             'activated_at': account.get('activated_at'), 'has_customer': bool(account.get('stripe_customer_id')),
+                             'subscription_id': account.get('stripe_subscription_id'), 'billing_source': binding['source'] if binding else None,
+                             'current_period_end': account.get('current_period_end'), 'cancel_at_period_end': account.get('cancel_at_period_end', False)},
+            'billing_enabled': os.getenv('VERIFY_ENABLE_BILLING') == '1',
+            'reviews': {'verified': verified, 'blocked': blocked, 'total': len(receipts)},
+            'outcomes': counts,
+            # Local estimate from signed receipts: metered but not yet on a finalized invoice.
+            'estimated_current_amount': counts['metered'] * REVIEW_UNIT_AMOUNT,
+            'authorized_amount': (counts['authorized'] + counts['pending']) * REVIEW_UNIT_AMOUNT,
+            'charges_avoided_amount': blocked * REVIEW_UNIT_AMOUNT,
+            'upcoming_invoice': upcoming,
+            'currency': REVIEW_CURRENCY,
+        }
+
+    @api.get('/billing/invoices')
+    async def billing_invoices(user=Depends(require_role("viewer"))):
+        org_id = user['org_id']
+        account = await get_billing_account(db, org_id)
+        if account and account.get('stripe_customer_id'):
+            try:
+                stripe, key = stripe_client()
+                listing = await asyncio.to_thread(stripe.Invoice.list, api_key=key, customer=account['stripe_customer_id'], limit=24)
+                for inv in _get(listing, 'data', []) or []:
+                    # Defense in depth: only the org's own customer.
+                    if _ref_id(_get(inv, 'customer')) == account['stripe_customer_id']:
+                        await store_invoice(db, inv, org_id)
+            except HTTPException:
+                pass
+            except Exception as e:
+                logger.warning('Stripe invoice listing failed; serving stored invoices: %s', type(e).__name__)
+        rows = await db.stripe_invoices.find({'org_id': org_id}, {'_id': 0}).sort('created', -1).to_list(100)
+        return {'invoices': [r for r in rows if r.get('status') in FINALIZED_INVOICE_STATES],
+                'drafts': [r for r in rows if r.get('status') == 'draft']}
+
+    @api.post('/billing/portal')
+    async def billing_portal(user=Depends(require_role("admin"))):
+        stripe, key = stripe_client()
+        account = await get_billing_account(db, user['org_id'])
+        if not account or not account.get('stripe_customer_id'):
+            raise HTTPException(409, 'No Stripe customer for this organization yet. Subscribe first.')
+        params = dict(api_key=key, customer=account['stripe_customer_id'], return_url=f'{return_origin()}/console/billing')
+        if os.getenv('STRIPE_PORTAL_CONFIGURATION_ID', '').startswith('bpc_'):
+            params['configuration'] = os.environ['STRIPE_PORTAL_CONFIGURATION_ID']
+        try:
+            session = await asyncio.to_thread(stripe.billing_portal.Session.create, **params)
+        except stripe.InvalidRequestError as e:
+            logger.warning('Stripe billing portal unavailable: %s', getattr(e, 'user_message', None) or type(e).__name__)
+            raise HTTPException(503, 'Stripe Customer Portal is not configured. Save a portal configuration in the Stripe Dashboard (test mode).')
+        except stripe.StripeError:
+            raise HTTPException(502, 'Stripe Customer Portal unavailable.')
+        return {'url': session.url}
+
+    async def _sync_subscription(stripe, key, subscription_id: str):
+        account = await db.billing_accounts.find_one({'stripe_subscription_id': subscription_id}, {'_id': 0})
+        if not account:
+            return
+        sub = await asyncio.to_thread(stripe.Subscription.retrieve, subscription_id, api_key=key)
+        if _ref_id(_get(sub, 'customer')) != account.get('stripe_customer_id'):
+            return
+        items = _get(_get(sub, 'items', {}), 'data', []) or []
+        period_end = _get(sub, 'current_period_end') or next((_get(i, 'current_period_end') for i in items if _get(i, 'current_period_end')), None)
+        await db.billing_accounts.update_one({'org_id': account['org_id'], 'stripe_subscription_id': subscription_id},
+                                             {'$set': {'subscription_status': _get(sub, 'status'), 'current_period_end': period_end,
+                                                       'cancel_at_period_end': bool(_get(sub, 'cancel_at_period_end', False)),
+                                                       'updated_at': time.time()}})
+
     @api.post('/webhook/stripe')
     async def webhook(request: Request):
         stripe, key = stripe_client()
-        secret = os.getenv('STRIPE_WEBHOOK_SECRET','')
+        secret = os.getenv('STRIPE_WEBHOOK_SECRET', '')
         if not secret:
             raise HTTPException(503, 'Stripe webhook not configured.')
         try:
-            event = stripe.Webhook.construct_event(await request.body(), request.headers.get('stripe-signature',''), secret)
+            event = stripe.Webhook.construct_event(await request.body(), request.headers.get('stripe-signature', ''), secret)
         except (ValueError, stripe.SignatureVerificationError):
             raise HTTPException(400, 'Invalid Stripe signature.')
         if event.get('livemode'):
             raise HTTPException(400, 'Live events not accepted.')
         obj = event['data']['object']
-        if event['type'] in ('checkout.session.completed','checkout.session.expired'):
+        etype = event['type']
+        if etype in ('checkout.session.completed', 'checkout.session.expired'):
             # Retrieve current state to avoid stale checkout events overwriting newer state.
             session = await asyncio.to_thread(stripe.checkout.Session.retrieve, obj['id'], api_key=key)
-            record = await db.payment_transactions.find_one({'provider':'stripe','session_id':session.id}, {'_id':0})
+            record = await db.payment_transactions.find_one({'provider': 'stripe', 'session_id': session.id}, {'_id': 0})
             # Only update checkouts we created; ownership is the org_id stored at creation.
             if record and record.get('payment_status') not in ('paid',):
                 update = await reconcile_session(stripe, key, session, record)
-                await db.payment_transactions.update_one({'provider':'stripe','session_id':session.id,'org_id':record['org_id']},{'$set':update})
-        if event['type'] in ('invoice.paid','invoice.payment_failed'):
-            # Store invoice events separately: replaying the same event is harmless.
-            await db.stripe_invoice_events.update_one({'_id':event['id']},{'$set':{'invoice_id':obj['id'],'customer_id':obj.get('customer'),'event_type':event['type'],'amount_paid':obj.get('amount_paid',0),'currency':obj.get('currency')}},upsert=True)
-        return {'ok':True}
+                await apply_reconciliation(db, record, update)
+        elif etype in SUBSCRIPTION_EVENTS:
+            await _sync_subscription(stripe, key, obj['id'])
+        elif etype in INVOICE_EVENTS:
+            # Audit trail of raw events (idempotent on event id).
+            await db.stripe_invoice_events.update_one({'_id': event['id']}, {'$set': {'invoice_id': obj['id'], 'customer_id': obj.get('customer'), 'event_type': etype, 'amount_paid': obj.get('amount_paid', 0), 'currency': obj.get('currency')}}, upsert=True)
+            account = await db.billing_accounts.find_one({'stripe_customer_id': obj.get('customer')}, {'_id': 0, 'org_id': 1})
+            if account:
+                # Re-read so out-of-order events cannot regress invoice state.
+                inv = await asyncio.to_thread(stripe.Invoice.retrieve, obj['id'], api_key=key)
+                await store_invoice(db, inv, account['org_id'])
+                if etype == 'invoice.payment_failed':
+                    logger.warning('Stripe invoice payment failed org=%s invoice=%s', account['org_id'], obj['id'])
+        return {'ok': True}

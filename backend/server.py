@@ -1689,6 +1689,11 @@ async def root():
 # ------------------------ startup ------------------------
 async def _ensure_indexes():
     await db.users.create_index("email", unique=True)
+    await db.billing_accounts.create_index("org_id", unique=True)
+    await db.billing_accounts.create_index("stripe_customer_id")
+    await db.billing_accounts.create_index("stripe_subscription_id")
+    await db.stripe_invoices.create_index([("org_id", 1), ("created", -1)])
+    await db.verify_receipts.create_index([("org_id", 1), ("created_at", -1)])
     await db.users.create_index("id", unique=True)
     await db.orgs.create_index("id", unique=True)
     await db.agents.create_index([("org_id", 1), ("created_at", -1)])
@@ -1734,8 +1739,9 @@ async def _seed_judge_demo():
     """Isolated judge demo tenant.
 
     Disabled unless JUDGE_DEMO_ENABLED=1 and a dedicated JUDGE_DEMO_PASSWORD is set.
-    The judge user lives in its own organization (never the admin org), has the
-    'editor' role (no billing, member or key administration), and signs in through
+    The judge user lives in its own organization (never the admin org) and is that
+    org's 'admin' (not owner), so it can run the full subscribe → review → meter →
+    invoice → Customer Portal flow for its own isolated org only. It signs in through
     the normal /auth/login flow, so every endpoint keeps its org_id scoping.
     No credential is ever hard-coded or sent to the browser.
     """
@@ -1755,7 +1761,7 @@ async def _seed_judge_demo():
             # Never repurpose a real account as the judge account.
             logger.warning("Judge demo disabled: %s belongs to a non-demo organization.", email)
             return None
-        update = {"role": "editor"}
+        update = {"role": "admin"}
         if not verify_password(password, existing["password_hash"]):
             update["password_hash"] = hash_password(password)
         await db.users.update_one({"email": email}, {"$set": update})
@@ -1770,7 +1776,7 @@ async def _seed_judge_demo():
         })
         await db.users.insert_one({
             "id": user_id, "org_id": org_id, "email": email, "name": "Judge",
-            "role": "editor", "password_hash": hash_password(password),
+            "role": "admin", "password_hash": hash_password(password),
             "created_at": now_utc().isoformat(),
         })
     await _seed_org_samples(org_id)

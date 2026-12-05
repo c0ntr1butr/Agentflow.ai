@@ -118,8 +118,8 @@ export default function PricingSuccess() {
               </p>
             )}
             <div className="mt-10 flex items-center justify-center gap-3">
-              <Link to="/console" className="btn-primary flex items-center gap-2" data-testid="pricing-success-console">
-                Open the console <ArrowRight size={14} />
+              <Link to={isMetered ? "/console/billing" : "/console"} className="btn-primary flex items-center gap-2" data-testid="pricing-success-console">
+                {isMetered ? "Open billing" : "Open the console"} <ArrowRight size={14} />
               </Link>
               <Link to="/docs" className="btn-secondary flex items-center gap-2">
                 Read the docs

@@ -1,7 +1,7 @@
 import { useState, useMemo } from "react";
 import { Link } from "react-router-dom";
 import { PublicShell } from "./PublicShell";
-import { API } from "@/lib/api";
+import api, { formatErr } from "@/lib/api";
 import { toast } from "sonner";
 import { Check, X, ArrowRight, Calculator, CreditCard, Loader2 } from "lucide-react";
 
@@ -93,26 +93,13 @@ export default function Pricing() {
   const startCheckout = async (packageId) => {
     setCheckoutLoading(packageId);
     try {
-      const r = await fetch(`${API}/payments/checkout`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${localStorage.getItem("gov_token")}`,
-        },
-        body: JSON.stringify({
-          package_id: packageId,
-          origin_url: window.location.origin,
-        }),
-      });
-      if (!r.ok) {
-        const d = await r.json().catch(() => ({}));
-        toast.error(d.detail || "Checkout unavailable — please contact us.");
-        return;
-      }
-      const data = await r.json();
+      // Authenticated (cookie + bearer); the org is resolved server-side.
+      const { data } = await api.post("/payments/checkout", { package_id: packageId });
       if (data.url) window.location.href = data.url;
     } catch (e) {
-      toast.error("Network error starting checkout.");
+      const code = e?.response?.status;
+      if (code === 401) toast.error("Sign in to the console first, then subscribe.");
+      else toast.error(e?.response ? formatErr(e.response.data?.detail) : "Network error starting checkout.");
     } finally {
       setCheckoutLoading(null);
     }
@@ -165,7 +152,7 @@ export default function Pricing() {
         </p>
         <div className="surface rounded-xl p-6 mt-8 text-left max-w-3xl mx-auto">
           <div className="text-cyan-300 font-mono-plex text-xs uppercase">AgentFlow Verify · Stripe sandbox</div>
-          <h2 className="font-display text-3xl mt-2">$5 / verified pull request</h2>
+          <h2 className="font-display text-3xl mt-2">$5 per verified PR review</h2>
           <p className="text-neutral-400 mt-2">Enroll in usage-based billing. No upfront review fee. Only authorized, verified outcomes should be metered.</p>
           <button className="btn-primary mt-5 flex items-center gap-2" disabled={!!checkoutLoading} onClick={() => startCheckout("verified_reviews")}><CreditCard size={16}/> {checkoutLoading ? "Redirecting…" : "Connect Stripe billing"}</button>
         </div>

@@ -23,10 +23,11 @@ import {
   PauseCircle,
   ShieldAlert,
   Gauge,
+  CreditCard,
 } from "lucide-react";
 
 const sections = [
-  { label: "AgentFlow Verify", items: [{to:"/console/verify",label:"Reviews & billing",icon:ShieldCheck,tid:"nav-verify"}] },
+  { label: "AgentFlow Verify", items: [{to:"/console/verify",label:"PR reviews",icon:ShieldCheck,tid:"nav-verify"},{to:"/console/billing",label:"Billing & invoices",icon:CreditCard,tid:"nav-billing"}] },
   {
     label: "RuntimeOS",
     items: [
