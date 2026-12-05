@@ -1,0 +1,32 @@
+# RuntimeOS on a single Nebius Cloud VM (or any Docker host).
+#   cp deploy.env.example deploy.env   # fill in keys
+#   docker compose --env-file deploy.env up -d --build
+services:
+  api:
+    build: ./backend
+    restart: unless-stopped
+    env_file: deploy.env
+    environment:
+      ENVIRONMENT: production
+      RUNTIMEOS_ENABLED: "1"
+    volumes:
+      - eval-reports:/app/evals/reports
+    expose:
+      - "8001"
+
+  web:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy-data:/data
+
+volumes:
+  eval-reports:
+  caddy-data:

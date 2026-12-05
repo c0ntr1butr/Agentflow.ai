@@ -1,0 +1,87 @@
+services:
+  - type: web
+    name: agentflow-verify-api
+    runtime: python
+    rootDir: backend
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.9
+      - key: DB_NAME
+        value: memoryos
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_ORG_NAME
+        value: AgentFlow Verify
+      - key: ENVIRONMENT
+        value: production
+      - key: ALLOWED_ORIGINS
+        value: https://agentflow-verify-web.onrender.com
+      - key: MONGO_URL
+        sync: false
+      - key: VERIFY_RECEIPT_SECRET
+        generateValue: true
+      - key: VERIFY_ENABLE_BILLING
+        value: "0"
+      - key: VERIFY_ALLOW_LOCAL_DEMO
+        value: "0"
+      - key: RUNTIMEOS_ALLOW_UNGOVERNED
+        value: "0"
+      - key: VERIFY_ALLOWED_REPOSITORIES
+        sync: false
+      - key: VERIFY_BILLING_ORG_ID
+        sync: false
+      - key: VERIFY_STRIPE_CUSTOMER_ID
+        sync: false
+      - key: VERIFY_STRIPE_SUBSCRIPTION_ID
+        sync: false
+      - key: VERIFY_STRIPE_METER_EVENT
+        value: verified_review
+      - key: VERIFY_GITHUB_WEBHOOK_SECRET
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: NEBIUS_API_KEY
+        sync: false
+      - key: NEMOTRON_MODEL
+        sync: false
+      - key: N8N_WEBHOOK_URL
+        sync: false
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: STRIPE_GROWTH_MONTHLY_PRICE_ID
+        sync: false
+      - key: STRIPE_GROWTH_ANNUAL_PRICE_ID
+        sync: false
+      - key: STRIPE_REVIEW_PRICE_ID
+        sync: false
+      - key: STRIPE_RETURN_ORIGIN
+        sync: false
+      - key: BREETH_API_KEY
+        sync: false
+      - key: BREETH_BASE_URL
+        value: https://api.thebreeth.com/v1
+
+  - type: web
+    name: agentflow-verify-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: yarn install --frozen-lockfile && yarn build
+    staticPublishPath: build
+    envVars:
+      - key: REACT_APP_BACKEND_URL
+        value: https://agentflow-verify-api.onrender.com
+
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
