@@ -113,6 +113,18 @@ export default function Billing() {
         </div>
       </div>
 
+      {/* Growth plan */}
+      <div className="surface border hairline rounded-xl p-6 mb-6 flex flex-wrap items-center justify-between gap-4" data-testid="billing-growth">
+        <div>
+          <div className="text-cyan-300 font-mono-plex text-xs uppercase">Platform plan</div>
+          <div className="font-display text-2xl mt-1">{summary?.growth?.active ? `Growth · ${summary.growth.interval === "year" ? "$14,990/yr" : "$1,499/mo"}` : "Community (free)"}</div>
+          <div className="text-sm text-neutral-400 mt-1">
+            {summary?.growth?.active ? <>Active since {day(summary.growth.activated_at)}. Verified server-side against Stripe.</> : summary?.growth?.status && summary.growth.status !== "none" ? <>Growth subscription status: <span className="text-amber-300">{summary.growth.status}</span></> : "Upgrade to Growth from the pricing page."}
+          </div>
+        </div>
+        {!summary?.growth?.active && <Link to="/pricing" className="btn-secondary">View plans</Link>}
+      </div>
+
       {/* KPIs */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-4">
         <StatCard label="Verified reviews" value={summary?.reviews.verified ?? "—"} hint="ALLOW receipts" accent="#6ee7b7" />

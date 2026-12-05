@@ -2,6 +2,7 @@ import {useState} from "react";
 import api from "@/lib/api";
 import Verify from "@/pages/Verify";
 import Billing from "@/pages/Billing";
+import { FinanceOverview, MakePayment, Merchants, PaymentGovernance, Transactions, FinanceInvoices } from "@/pages/Finance";
 import "@/App.css";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider, useAuth } from "@/lib/auth";
@@ -109,6 +110,12 @@ function App() {
               <Route index element={<Overview />} />
               <Route path="verify" element={<Verify />} />
               <Route path="billing" element={<Billing />} />
+              <Route path="finance" element={<FinanceOverview />} />
+              <Route path="finance/pay" element={<MakePayment />} />
+              <Route path="finance/merchants" element={<Merchants />} />
+              <Route path="finance/governance" element={<PaymentGovernance />} />
+              <Route path="finance/transactions" element={<Transactions />} />
+              <Route path="finance/invoices" element={<FinanceInvoices />} />
               <Route path="workspace" element={<Workspace />} />
               <Route path="mcp" element={<McpRegistry />} />
               <Route path="approvals" element={<Approvals />} />

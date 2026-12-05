@@ -1694,6 +1694,14 @@ async def _ensure_indexes():
     await db.billing_accounts.create_index("stripe_subscription_id")
     await db.stripe_invoices.create_index([("org_id", 1), ("created", -1)])
     await db.verify_receipts.create_index([("org_id", 1), ("created_at", -1)])
+    await db.finance_payments.create_index([("org_id", 1), ("idempotency_key", 1)], unique=True)
+    await db.finance_payments.create_index([("org_id", 1), ("created_at", -1)])
+    await db.finance_payments.create_index("id", unique=True)
+    await db.finance_payments.create_index("charge_id")
+    await db.finance_payments.create_index("payment_intent_id")
+    await db.merchants.create_index([("org_id", 1), ("created_at", -1)])
+    await db.merchants.create_index("stripe_account_id")
+    await db.finance_policies.create_index("org_id", unique=True)
     await db.users.create_index("id", unique=True)
     await db.orgs.create_index("id", unique=True)
     await db.agents.create_index([("org_id", 1), ("created_at", -1)])
@@ -1873,6 +1881,8 @@ runtime = Runtime(db, broadcast=_runtime_broadcast)
 api.include_router(build_runtime_router(runtime, get_current_user, require_role))
 from verify import build_verify_router
 api.include_router(build_verify_router(db, runtime, require_role))
+from finance import build_finance_router
+api.include_router(build_finance_router(db, require_role))
 app.include_router(api)
 
 # ============================================================

@@ -25,8 +25,7 @@ PRICE_ENV = {
 REVIEW_UNIT_AMOUNT = 500
 REVIEW_CURRENCY = 'usd'
 PLAN_LABEL = '$5 per verified PR review'
-# Final states are never re-evaluated by the status endpoint.
-FINAL_STATES = {'paid', 'active', 'failed'}
+GROWTH_PACKAGES = {'growth_monthly': 'month', 'growth_annual': 'year'}
 FINALIZED_INVOICE_STATES = {'open', 'paid', 'uncollectible', 'void'}
 SUBSCRIPTION_EVENTS = {'customer.subscription.created', 'customer.subscription.updated', 'customer.subscription.deleted',
                        'customer.subscription.paused', 'customer.subscription.resumed'}
@@ -82,18 +81,48 @@ def is_subscribed(account: Optional[dict]) -> bool:
 async def resolve_billing_binding(db, org_id: str) -> Optional[dict]:
     """Return {customer, subscription, source} for metering this org, or None.
 
-    Normal SaaS customers use their own persisted billing account. The legacy
-    single-tenant env binding is kept only as a fallback for the configured org.
+    Bindings are always organization-scoped (billing_accounts). The old global
+    VERIFY_STRIPE_CUSTOMER_ID / VERIFY_STRIPE_SUBSCRIPTION_ID variables are no
+    longer used for billing; they are only read once to migrate the configured
+    org, after the subscription is verified in Stripe.
     """
     account = await get_billing_account(db, org_id)
     if is_subscribed(account):
         return {'customer': account['stripe_customer_id'], 'subscription': account['stripe_subscription_id'], 'source': 'account'}
+    if await migrate_legacy_binding(db, org_id):
+        account = await get_billing_account(db, org_id)
+        return {'customer': account['stripe_customer_id'], 'subscription': account['stripe_subscription_id'], 'source': 'account'}
+    return None
+
+
+async def migrate_legacy_binding(db, org_id: str) -> bool:
+    """One-time, verified import of the legacy env binding into billing_accounts."""
     legacy_org = os.getenv('VERIFY_BILLING_ORG_ID', '')
     customer = os.getenv('VERIFY_STRIPE_CUSTOMER_ID', '')
     subscription = os.getenv('VERIFY_STRIPE_SUBSCRIPTION_ID', '')
-    if legacy_org and org_id == legacy_org and customer and subscription:
-        return {'customer': customer, 'subscription': subscription, 'source': 'legacy_env'}
-    return None
+    if not (legacy_org and org_id == legacy_org and customer and subscription):
+        return False
+    account = await get_billing_account(db, org_id)
+    if account and account.get('stripe_customer_id') not in (None, '', customer):
+        return False  # org already has its own customer: never overwrite
+    try:
+        stripe, key = stripe_client()
+        sub = await asyncio.to_thread(stripe.Subscription.retrieve, subscription, api_key=key)
+    except Exception as e:
+        logger.warning('Legacy billing migration skipped: %s', type(e).__name__)
+        return False
+    price = os.getenv(PRICE_ENV['verified_reviews'], '')
+    items = _get(_get(sub, 'items', {}), 'data', []) or []
+    if _ref_id(_get(sub, 'customer')) != customer or _get(sub, 'status') != 'active' or \
+            not any(_get(_get(i, 'price'), 'id') == price for i in items):
+        return False
+    await db.billing_accounts.update_one(
+        {'org_id': org_id},
+        {'$set': {'stripe_customer_id': customer, 'stripe_subscription_id': subscription, 'subscription_status': 'active',
+                  'plan': 'verified_reviews', 'price_id': price, 'migrated_from_env': True, 'updated_at': time.time()},
+         '$setOnInsert': {'org_id': org_id, 'created_at': time.time(), 'activated_at': time.time()}}, upsert=True)
+    logger.info('Migrated legacy Stripe binding into billing_accounts for configured org')
+    return True
 
 
 async def ensure_customer(db, stripe, key, org_id: str) -> str:
@@ -185,6 +214,48 @@ async def _verify_metered_activation(stripe, key, session, record) -> Optional[d
     }
 
 
+async def _verify_growth_activation(stripe, key, session, record) -> Optional[dict]:
+    """Verify a paid fixed-price Growth subscription checkout before activating the plan."""
+    package = record.get('package_id')
+    expected_price = os.getenv(PRICE_ENV.get(package, ''), '')
+    metadata = _get(session, 'metadata', {}) or {}
+    if not (
+        package in GROWTH_PACKAGES and expected_price.startswith('price_')
+        and _get(session, 'mode') == 'subscription' and _get(session, 'status') == 'complete'
+        and _get(session, 'payment_status') == 'paid'
+        and _get(metadata, 'checkout_ref') == record.get('checkout_ref') and _get(metadata, 'package_id') == package
+    ):
+        return None
+    subscription_id = _ref_id(_get(session, 'subscription'))
+    customer_id = _ref_id(_get(session, 'customer'))
+    if not subscription_id or not customer_id:
+        return None
+    if record.get('stripe_customer_id') and customer_id != record['stripe_customer_id']:
+        return None
+    sub = await asyncio.to_thread(stripe.Subscription.retrieve, subscription_id, api_key=key)
+    if _get(sub, 'status') not in ('active', 'trialing') or _ref_id(_get(sub, 'customer')) != customer_id:
+        return None
+    sub_meta = _get(sub, 'metadata', {})
+    if _get(sub_meta, 'checkout_ref') != record.get('checkout_ref'):
+        return None
+    items = _get(_get(sub, 'items', {}), 'data', []) or []
+    match = next((i for i in items if _get(_get(i, 'price'), 'id') == expected_price), None)
+    if not match:
+        return None
+    price = _get(match, 'price')
+    interval = _get(_get(price, 'recurring', {}), 'interval')
+    if interval != GROWTH_PACKAGES[package]:
+        return None
+    # Charged amount must equal the configured price for one seat (fixed-price validation).
+    if _get(session, 'amount_total') != (_get(price, 'unit_amount') or 0) * (_get(match, 'quantity') or 1):
+        return None
+    return {
+        'stripe_customer_id': customer_id, 'growth_subscription_id': subscription_id, 'growth_status': _get(sub, 'status'),
+        'growth_price_id': expected_price, 'growth_interval': interval,
+        'stripe_invoice_id': _ref_id(_get(session, 'invoice')) or _ref_id(_get(sub, 'latest_invoice')),
+    }
+
+
 async def reconcile_session(stripe, key, session, record) -> dict:
     """Derive our record's state from the live Checkout Session (and subscription)."""
     raw_payment_status = _get(session, 'payment_status')
@@ -206,14 +277,23 @@ async def reconcile_session(stripe, key, session, record) -> dict:
         else:
             update['payment_status'] = 'initiated'
     else:
-        # Fixed-price packages: unchanged validation.
+        # Fixed-price packages: payment status mirrors Stripe; the plan activates only
+        # after the subscription, price, interval, amount and customer are verified.
         if raw_payment_status == 'paid':
             update['payment_status'] = 'paid'
+            facts = await _verify_growth_activation(stripe, key, session, record)
+            if facts:
+                update.update(facts, activation='growth_plan')
         elif _get(session, 'status') == 'complete' and raw_payment_status == 'no_payment_required':
             update['payment_status'] = 'active'
         else:
             update['payment_status'] = 'initiated'
     return update
+
+
+def checkout_is_final(record: dict) -> bool:
+    return record.get('payment_status') == 'failed' or bool(record.get('activation')) or \
+        (record.get('payment_status') == 'active' and record.get('package_id') not in GROWTH_PACKAGES and record.get('package_id') != 'verified_reviews')
 
 
 async def apply_reconciliation(db, record: dict, update: dict):
@@ -230,12 +310,31 @@ async def apply_reconciliation(db, record: dict, update: dict):
                       'activated_at': record.get('activated_at') or time.time(), 'updated_at': time.time()},
              '$setOnInsert': {'org_id': record['org_id'], 'created_at': time.time()}},
             upsert=True)
+    elif update.get('activation') == 'growth_plan':
+        await db.billing_accounts.update_one(
+            {'org_id': record['org_id']},
+            {'$set': {'stripe_customer_id': update['stripe_customer_id'],
+                      'growth_subscription_id': update['growth_subscription_id'], 'growth_status': update['growth_status'],
+                      'growth_price_id': update['growth_price_id'], 'growth_interval': update['growth_interval'],
+                      'plan_tier': 'growth', 'growth_activated_at': time.time(), 'updated_at': time.time()},
+             '$setOnInsert': {'org_id': record['org_id'], 'subscription_status': 'none', 'created_at': time.time()}},
+            upsert=True)
+        if update.get('stripe_invoice_id'):
+            try:
+                stripe, key = stripe_client()
+                inv = await asyncio.to_thread(stripe.Invoice.retrieve, update['stripe_invoice_id'], api_key=key)
+                if _ref_id(_get(inv, 'customer')) == update['stripe_customer_id']:
+                    await store_invoice(db, inv, record['org_id'])
+            except Exception as e:
+                logger.warning('Could not store Growth invoice: %s', type(e).__name__)
 
 
 def _public_status(record: dict) -> dict:
     out = {k: record.get(k) for k in ('payment_status', 'amount_total', 'currency', 'package_id', 'provider', 'subscription_status', 'activation')}
     if record.get('activation') == 'metered_subscription':
         out['message'] = 'Subscription activated — $5 per verified outcome'
+    elif record.get('activation') == 'growth_plan':
+        out['message'] = 'Growth plan activated'
     return out
 
 
@@ -271,6 +370,11 @@ def invoice_doc(inv, org_id: str) -> dict:
         'customer': _ref_id(_get(inv, 'customer')), 'subscription': _invoice_subscription(inv),
         'usage_period_start': usage_start, 'usage_period_end': usage_end,
         'attempted': _get(inv, 'attempted', False), 'updated_at': time.time(),
+        'due_date': _get(inv, 'due_date'), 'customer_name': _get(inv, 'customer_name'),
+        'collection_method': _get(inv, 'collection_method'), 'description': _get(inv, 'description'),
+        'payment_intent': _ref_id(_get(inv, 'payment_intent')),
+        'kind': _get(_get(inv, 'metadata', {}), 'kind') or ('subscription' if _invoice_subscription(inv) else 'one_off'),
+        'merchant': 'AgentFlow.ai',  # invoices are issued by the platform account
     }
 
 
@@ -299,6 +403,10 @@ def outcome_status(receipt: dict, invoices: list) -> str:
     return 'metered'
 
 
+# Other modules (finance) register async handlers(db, stripe, key, event) -> bool (True = handled).
+EVENT_HANDLERS = []
+
+
 # ---------------------------------------------------------------- routes
 def register_stripe_routes(api, db, require_role):
     @api.post('/payments/checkout')
@@ -310,6 +418,8 @@ def register_stripe_routes(api, db, require_role):
         org_id = user['org_id']
         if body.package_id == 'verified_reviews' and is_subscribed(await get_billing_account(db, org_id)):
             raise HTTPException(409, 'This organization already has an active AgentFlow Verify subscription. Use Manage Billing.')
+        if body.package_id in GROWTH_PACKAGES and ((await get_billing_account(db, org_id)) or {}).get('growth_status') in ('active', 'trialing'):
+            raise HTTPException(409, 'This organization already has an active Growth plan. Use Manage Billing to change it.')
         origin = return_origin()
         ref = secrets.token_urlsafe(24)
         item = {'price': price}
@@ -337,7 +447,7 @@ def register_stripe_routes(api, db, require_role):
         record = await db.payment_transactions.find_one({'checkout_ref': ref, 'provider': 'stripe', 'org_id': user['org_id']}, {'_id': 0})
         if not record:
             raise HTTPException(404, 'Checkout not found.')
-        if record.get('payment_status') not in FINAL_STATES and record.get('session_id'):
+        if not checkout_is_final(record) and record.get('session_id'):
             # Webhooks can lag or be unconfigured: reconcile against Stripe directly.
             try:
                 stripe, key = stripe_client()
@@ -380,6 +490,10 @@ def register_stripe_routes(api, db, require_role):
                 logger.warning('Stripe upcoming invoice preview unavailable: %s', type(e).__name__)
         binding = await resolve_billing_binding(db, org_id)
         return {
+            'growth': {'status': account.get('growth_status') or 'none', 'active': account.get('growth_status') in ('active', 'trialing'),
+                       'interval': account.get('growth_interval'), 'activated_at': account.get('growth_activated_at'),
+                       'annual_available': os.getenv(PRICE_ENV['growth_annual'], '').startswith('price_'),
+                       'monthly_available': os.getenv(PRICE_ENV['growth_monthly'], '').startswith('price_')},
             'plan': {'id': 'verified_reviews', 'label': PLAN_LABEL, 'unit_amount': REVIEW_UNIT_AMOUNT, 'currency': REVIEW_CURRENCY,
                      'price_configured': os.getenv(PRICE_ENV['verified_reviews'], '').startswith('price_')},
             'subscription': {'status': account.get('subscription_status') or 'none', 'subscribed': is_subscribed(account),
@@ -436,6 +550,13 @@ def register_stripe_routes(api, db, require_role):
         return {'url': session.url}
 
     async def _sync_subscription(stripe, key, subscription_id: str):
+        account = await db.billing_accounts.find_one({'growth_subscription_id': subscription_id}, {'_id': 0})
+        if account:
+            sub = await asyncio.to_thread(stripe.Subscription.retrieve, subscription_id, api_key=key)
+            if _ref_id(_get(sub, 'customer')) == account.get('stripe_customer_id'):
+                await db.billing_accounts.update_one({'org_id': account['org_id'], 'growth_subscription_id': subscription_id},
+                                                     {'$set': {'growth_status': _get(sub, 'status'), 'updated_at': time.time()}})
+            return
         account = await db.billing_accounts.find_one({'stripe_subscription_id': subscription_id}, {'_id': 0})
         if not account:
             return
@@ -452,23 +573,43 @@ def register_stripe_routes(api, db, require_role):
     @api.post('/webhook/stripe')
     async def webhook(request: Request):
         stripe, key = stripe_client()
-        secret = os.getenv('STRIPE_WEBHOOK_SECRET', '')
-        if not secret:
+        # Platform endpoint secret, plus an optional separate Connect endpoint secret.
+        secrets_ = [s for s in (os.getenv('STRIPE_WEBHOOK_SECRET', ''), os.getenv('STRIPE_CONNECT_WEBHOOK_SECRET', '')) if s]
+        if not secrets_:
             raise HTTPException(503, 'Stripe webhook not configured.')
-        try:
-            event = stripe.Webhook.construct_event(await request.body(), request.headers.get('stripe-signature', ''), secret)
-        except (ValueError, stripe.SignatureVerificationError):
+        raw, sig = await request.body(), request.headers.get('stripe-signature', '')
+        event = None
+        for secret in secrets_:
+            try:
+                event = stripe.Webhook.construct_event(raw, sig, secret)
+                break
+            except (ValueError, stripe.SignatureVerificationError):
+                continue
+        if event is None:
             raise HTTPException(400, 'Invalid Stripe signature.')
         if event.get('livemode'):
             raise HTTPException(400, 'Live events not accepted.')
+        # Deduplicate: handlers are idempotent, but skip events already processed.
+        if await db.stripe_events.find_one({'_id': event['id']}, {'_id': 1}):
+            return {'ok': True, 'duplicate': True}
+        await process_event(stripe, key, event)
+        await db.stripe_events.update_one({'_id': event['id']}, {'$set': {'type': event['type'], 'account': event.get('account'), 'processed_at': time.time()}}, upsert=True)
+        return {'ok': True}
+
+    async def process_event(stripe, key, event):
         obj = event['data']['object']
         etype = event['type']
+        handled = False
+        for handler in EVENT_HANDLERS:
+            handled = await handler(db, stripe, key, event) or handled
+        if handled:
+            return
         if etype in ('checkout.session.completed', 'checkout.session.expired'):
             # Retrieve current state to avoid stale checkout events overwriting newer state.
             session = await asyncio.to_thread(stripe.checkout.Session.retrieve, obj['id'], api_key=key)
             record = await db.payment_transactions.find_one({'provider': 'stripe', 'session_id': session.id}, {'_id': 0})
             # Only update checkouts we created; ownership is the org_id stored at creation.
-            if record and record.get('payment_status') not in ('paid',):
+            if record and not checkout_is_final(record):
                 update = await reconcile_session(stripe, key, session, record)
                 await apply_reconciliation(db, record, update)
         elif etype in SUBSCRIPTION_EVENTS:
@@ -483,4 +624,3 @@ def register_stripe_routes(api, db, require_role):
                 await store_invoice(db, inv, account['org_id'])
                 if etype == 'invoice.payment_failed':
                     logger.warning('Stripe invoice payment failed org=%s invoice=%s', account['org_id'], obj['id'])
-        return {'ok': True}

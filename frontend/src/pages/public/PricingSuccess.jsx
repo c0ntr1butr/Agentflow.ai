@@ -31,7 +31,8 @@ export default function PricingSuccess() {
         // Authenticated request: cookie + bearer token (status is tenant-scoped).
         const { data: d } = await api.get(`/payments/status/${encodeURIComponent(checkoutRef)}`);
         if (cancelled) return;
-        if (["paid", "active"].includes(d.payment_status)) {
+        // Success only once the server has verified and activated the plan in Stripe.
+        if (d.activation || (d.payment_status === "active" && !String(d.package_id || "").startsWith("growth"))) {
           setState({
             phase: "success",
             attempts: attempt,
@@ -98,7 +99,7 @@ export default function PricingSuccess() {
               <CheckCircle2 size={28} className="text-emerald-300" />
             </div>
             <h1 className="font-display text-4xl tracking-tight mt-6" data-testid="pricing-success-heading">
-              {isMetered ? "Subscription activated — $5 per verified outcome" : "Subscription confirmed"}
+              {isMetered ? "Subscription activated — $5 per verified outcome" : state.activation === "growth_plan" ? "Growth plan activated" : "Subscription confirmed"}
             </h1>
             {isMetered ? (
               <p className="text-neutral-400 mt-4 max-w-md mx-auto leading-relaxed" data-testid="pricing-success-metered">

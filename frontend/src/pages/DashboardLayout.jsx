@@ -24,10 +24,25 @@ import {
   ShieldAlert,
   Gauge,
   CreditCard,
+  Wallet,
+  Send,
+  Store,
+  Scale,
+  ArrowLeftRight,
+  FileText,
 } from "lucide-react";
 
 const sections = [
-  { label: "AgentFlow Verify", items: [{to:"/console/verify",label:"PR reviews",icon:ShieldCheck,tid:"nav-verify"},{to:"/console/billing",label:"Billing & invoices",icon:CreditCard,tid:"nav-billing"}] },
+  { label: "AgentFlow Verify", items: [{to:"/console/verify",label:"PR reviews",icon:ShieldCheck,tid:"nav-verify"}] },
+  { label: "Payments & Finance", items: [
+      { to: "/console/finance", label: "Overview", icon: Wallet, tid: "nav-fin-overview", end: true },
+      { to: "/console/finance/pay", label: "Make Payment", icon: Send, tid: "nav-fin-pay" },
+      { to: "/console/finance/merchants", label: "Connected Merchants", icon: Store, tid: "nav-fin-merchants" },
+      { to: "/console/finance/governance", label: "Payment Governance", icon: Scale, tid: "nav-fin-governance" },
+      { to: "/console/finance/transactions", label: "Transactions", icon: ArrowLeftRight, tid: "nav-fin-transactions" },
+      { to: "/console/finance/invoices", label: "Invoices", icon: FileText, tid: "nav-fin-invoices" },
+      { to: "/console/billing", label: "Billing & Subscriptions", icon: CreditCard, tid: "nav-billing" },
+  ] },
   {
     label: "RuntimeOS",
     items: [
