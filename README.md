@@ -192,3 +192,5 @@ AgentFlow.ai is an evolving integration prototype built on the earlier MemoryGat
 ## Verified AI Review
 
 Governed pull request review.
+
+Reviews require validated evidence before billing.
